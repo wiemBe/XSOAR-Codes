@@ -357,13 +357,9 @@ tags:
 enabled: true
 scripttarget: 0
 runas: DBotWeakRole
-dependson:
-  must:
-  - '|||nessus-cve-plugin-lookup'
 args:
 - name: cves
-  description: "Kontrol edilecek CVE'ler. Playbook'ta ${NVDDailyReport.CVE} verilir (ID, Score, Severity, Published okunur); virgüllü CVE ID listesi de olur. Boşsa yalnızca listede bekleyenlere bakılır."
-  isArray: true
+  description: "Kontrol edilecek CVE'ler. Playbook'ta NVDDailyReport.CVE verilir (ID, Score, Severity, Published okunur); virgüllü CVE ID listesi de olur. Boşsa yalnızca listede bekleyenlere bakılır."
 - name: state_list
   description: "Sonuçların yazıldığı XSOAR listesinin adı (JSON)."
   defaultValue: "NVD_CVE_Nessus_Plugins"
@@ -402,13 +398,13 @@ outputs:
   type: String
   description: CVE ID.
 - contextPath: NessusPluginCheck.CVE.Score
-  type: Number
+  type: Unknown
   description: CVSS skoru.
 - contextPath: NessusPluginCheck.CVE.Status
   type: String
   description: PLUGIN_VAR, PLUGIN_BEKLIYOR ya da PLUGIN_CIKMADI.
 - contextPath: NessusPluginCheck.CVE.HasPlugin
-  type: Boolean
+  type: Unknown
   description: Nessus plugin'i var mı.
 - contextPath: NessusPluginCheck.CVE.PluginIDs
   type: Unknown
@@ -417,7 +413,7 @@ outputs:
   type: Unknown
   description: Plugin ID ve adları.
 - contextPath: NessusPluginCheck.CVE.PluginCount
-  type: Number
+  type: Unknown
   description: Toplam plugin sayısı.
 - contextPath: NessusPluginCheck.CVE.PluginFound
   type: String
