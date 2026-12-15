@@ -7,7 +7,7 @@ NVD'de yayımlanan yüksek/kritik CVE'leri takip eder; tenable.com'da Nessus plu
 | Tür | Ad | Dosya |
 | --- | --- | --- |
 | Entegrasyon | Nessus CVE Targeted Scan | [NessusCVETargetedScan.yml](Integrations/NessusCVETargetedScan/NessusCVETargetedScan.yml) |
-| Script | NVDDailyHighCVEReport | [NVDDailyHighCVEReport.py](Scripts/NVDDailyHighCVEReport/NVDDailyHighCVEReport.py) + [.yml](Scripts/NVDDailyHighCVEReport/NVDDailyHighCVEReport.yml) |
+| Script | NVDDailyHighCVEReport | [NVDDailyHighCVEReport.yml](Scripts/NVDDailyHighCVEReport/NVDDailyHighCVEReport.yml) |
 
 ### Entegrasyon komutları
 
@@ -36,7 +36,7 @@ NVD'de yayımlanan yüksek/kritik CVE'leri takip eder; tenable.com'da Nessus plu
 1. **Entegrasyon:** Settings > Integrations > Upload ile `NessusCVETargetedScan.yml`'ı yükle. İki instance önerilir:
    - internete çıkabilen, yalnızca tenable.com araması yapan (Nessus URL boş),
    - Nessus Manager'a erişen engine üzerinde, Policy ID ve Scan ID girilmiş.
-2. **Script:** Automations'da `NVDDailyHighCVEReport` adıyla yeni Python 3 automation oluştur, `NVDDailyHighCVEReport.py` içeriğini yapıştır; argümanlar için `NVDDailyHighCVEReport.yml`'a bak. (demisto-sdk ile `demisto-sdk upload -i Packs/NessusCVETargetedScan` de kullanılabilir.)
+2. **Script:** Automations > Import ile `NVDDailyHighCVEReport.yml`'ı yükle.
 3. Script'i günlük bir job'a bağla.
 
 ### Bağımlılıklar
@@ -46,5 +46,4 @@ NVD'de yayımlanan yüksek/kritik CVE'leri takip eder; tenable.com'da Nessus plu
 
 ## Dosyalar hakkında
 
-- Entegrasyon, XSOAR'dan export edilen **tek parça (unified) YAML** olarak tutulur; kod YAML'ın içindedir. Doğrudan yüklenebilir.
-- Script'te asıl kaynak **`.py`** dosyasıdır. `.yml`, demisto-sdk'nin ayrık formatındadır (`script: '-'`) ve argümanları, çıktıları tanımlar.
+Entegrasyon da script de **tek parça (unified) YAML** olarak tutulur: kod YAML'ın `script:` alanının içindedir, ayrı `.py` yoktur. Dosyalar XSOAR'a doğrudan import edilebilir; kodu değiştirince XSOAR'dan export edip buradaki dosyanın üzerine yazmak yeterli.

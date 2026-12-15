@@ -12,7 +12,6 @@ Packs/
     pack_metadata.json
     README.md
     Integrations/<EntegrasyonAdı>/<EntegrasyonAdı>.yml
-    Scripts/<ScriptAdı>/<ScriptAdı>.py
     Scripts/<ScriptAdı>/<ScriptAdı>.yml
     Playbooks/                     # gerektiğinde
 ```
@@ -26,6 +25,7 @@ Packs/
 ## Kurallar
 
 - Yeni entegrasyon ya da script için uygun pack'e ekle; yoksa yeni pack aç.
+- Entegrasyon ve script'ler, kodu içinde tek parça (unified) YAML olarak tutulur; XSOAR'a doğrudan import edilebilir. Ayrı `.py` dosyası tutulmaz.
 - Dosya ve klasör adı, XSOAR'daki `id` / `name` ile aynı olsun.
 - URL, IP, API key, şifre, gerçek mail adresi gibi kuruma özel bilgiler kodda değil, instance ayarlarında ya da argümanlarda durur. Repo public.
 - Her pack'in `README.md`'si kurulum adımlarını ve bağımlılıkları anlatır.
