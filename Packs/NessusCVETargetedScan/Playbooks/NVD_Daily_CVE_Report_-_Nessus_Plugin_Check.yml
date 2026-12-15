@@ -1,0 +1,154 @@
+id: NVD Daily CVE Report - Nessus Plugin Check
+version: -1
+name: NVD Daily CVE Report - Nessus Plugin Check
+description: "NVDDailyHighCVEReport ile NVD'deki yüksek/kritik CVE'leri raporlar, ardından CVENessusPluginCheck ile Nessus plugin'i olup olmadığına bakar ve sonucu NVD_CVE_Nessus_Plugins listesinde CVE'nin yanına yazar. Günlük job'a bağlanır."
+starttaskid: "0"
+tasks:
+  "0":
+    id: "0"
+    taskid: 50dbfe32-e316-4421-9be4-7d872a210d57
+    type: start
+    task:
+      id: 50dbfe32-e316-4421-9be4-7d872a210d57
+      version: -1
+      name: ""
+      description: ""
+      iscommand: false
+      brand: ""
+    nexttasks:
+      '#none#':
+      - "1"
+    separatecontext: false
+    continueonerror: false
+    continueonerrortype: ""
+    view: |-
+      {
+        "position": {
+          "x": 450,
+          "y": 50
+        }
+      }
+    note: false
+    timertriggers: []
+    ignoreworker: false
+    skipunavailable: false
+    quietmode: 0
+    isoversize: false
+    isautoswitchedtoquietmode: false
+  "1":
+    id: "1"
+    taskid: f5eecc9e-535f-426c-84c6-ad194c19c32a
+    type: regular
+    task:
+      id: f5eecc9e-535f-426c-84c6-ad194c19c32a
+      version: -1
+      name: NVD günlük CVE raporu
+      description: NVD'den CVSS eşiğinin üzerindeki yeni CVE'leri çeker, mail gönderir. Çıktı NVDDailyReport.CVE.
+      scriptName: NVDDailyHighCVEReport
+      type: regular
+      iscommand: false
+      brand: ""
+    nexttasks:
+      '#none#':
+      - "2"
+    scriptarguments: {}
+    separatecontext: false
+    continueonerror: true
+    continueonerrortype: ""
+    view: |-
+      {
+        "position": {
+          "x": 450,
+          "y": 200
+        }
+      }
+    note: false
+    timertriggers: []
+    ignoreworker: false
+    skipunavailable: false
+    quietmode: 0
+    isoversize: false
+    isautoswitchedtoquietmode: false
+  "2":
+    id: "2"
+    taskid: f0c27a09-d5b2-488a-b24d-e9575cdab7f8
+    type: regular
+    task:
+      id: f0c27a09-d5b2-488a-b24d-e9575cdab7f8
+      version: -1
+      name: Nessus plugin kontrolü
+      description: Raporlanan CVE'ler ve listede bekleyenler için tenable.com'da Nessus plugin'i arar, sonucu NVD_CVE_Nessus_Plugins listesine yazar.
+      scriptName: CVENessusPluginCheck
+      type: regular
+      iscommand: false
+      brand: ""
+    nexttasks:
+      '#none#':
+      - "3"
+    scriptarguments:
+      cves:
+        complex:
+          root: NVDDailyReport.CVE
+    separatecontext: false
+    continueonerror: false
+    continueonerrortype: ""
+    view: |-
+      {
+        "position": {
+          "x": 450,
+          "y": 380
+        }
+      }
+    note: false
+    timertriggers: []
+    ignoreworker: false
+    skipunavailable: false
+    quietmode: 0
+    isoversize: false
+    isautoswitchedtoquietmode: false
+  "3":
+    id: "3"
+    taskid: 0c129b7a-2457-4980-98ee-baf4ec7f5fdb
+    type: title
+    task:
+      id: 0c129b7a-2457-4980-98ee-baf4ec7f5fdb
+      version: -1
+      name: Bitti
+      description: ""
+      iscommand: false
+      brand: ""
+    separatecontext: false
+    continueonerror: false
+    continueonerrortype: ""
+    view: |-
+      {
+        "position": {
+          "x": 450,
+          "y": 560
+        }
+      }
+    note: false
+    timertriggers: []
+    ignoreworker: false
+    skipunavailable: false
+    quietmode: 0
+    isoversize: false
+    isautoswitchedtoquietmode: false
+view: |-
+  {
+    "linkLabelsPosition": {},
+    "paper": {
+      "dimensions": {
+        "height": 575,
+        "width": 380,
+        "x": 450,
+        "y": 50
+      }
+    }
+  }
+inputs: []
+outputs: []
+quiet: false
+fromversion: 6.10.0
+tests:
+- No tests

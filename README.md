@@ -20,7 +20,7 @@ Packs/
 
 | Pack | İçerik |
 | --- | --- |
-| [NessusCVETargetedScan](Packs/NessusCVETargetedScan) | NVD'deki yüksek/kritik CVE'leri takip eder, tenable.com'da Nessus plugin'i çıkınca hedefli Nessus taraması başlatır. |
+| [NessusCVETargetedScan](Packs/NessusCVETargetedScan) | NVD'deki yüksek/kritik CVE'leri takip eder, tenable.com'da Nessus plugin'i çıkınca hedefli Nessus taraması başlatır. Playbook akışında CVE'lerin Nessus plugin durumunu bir XSOAR listesinde tutar. |
 
 ## Kurallar
 

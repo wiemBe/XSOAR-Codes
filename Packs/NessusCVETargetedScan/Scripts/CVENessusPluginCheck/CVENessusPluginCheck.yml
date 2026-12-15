@@ -1,0 +1,427 @@
+commonfields:
+  id: CVENessusPluginCheck
+  version: -1
+name: CVENessusPluginCheck
+comment: "NVDDailyHighCVEReport çıktısındaki CVE'ler için tenable.com'da Nessus plugin'i arar, sonucu XSOAR listesinde CVE'nin yanına yazar. Plugin bekleyen eski CVE'lere her çalışmada tekrar bakar."
+script: |
+  """
+  CVENessusPluginCheck - Cortex XSOAR 8 automation (Python 3)
+
+  NVDDailyHighCVEReport'un çıkardığı CVE'ler için tenable.com'da Nessus plugin'i var mı
+  diye bakar ("Nessus CVE Targeted Scan" entegrasyonunun nessus-cve-plugin-lookup komutu)
+  ve sonucu bir XSOAR listesinde (Settings > Lists) CVE'nin yanına yazar.
+
+  Playbook'ta NVDDailyHighCVEReport'tan sonra çalışır:
+    cves = ${NVDDailyReport.CVE}  (ID, Score, Severity, Published alanları okunur)
+  Düz CVE ID listesi ("CVE-2026-1111,CVE-2026-2222") de verilebilir.
+
+  Plugin'ler çoğu zaman CVE yayımlandıktan birkaç gün sonra çıkar. Bu yüzden script o gün
+  gelen CVE'lere ek olarak listede plugin bekleyen eski CVE'lere de tekrar bakar; girdi boş
+  olsa da çalışır.
+
+  Listedeki kayıt (JSON, CVE ID'ye göre):
+    "CVE-2026-1234": {"score": 9.8, "severity": "CRITICAL", "published": "2026-12-14",
+                      "first_seen": "2026-12-15", "status": "PLUGIN_VAR",
+                      "plugin_count": 2, "plugins": [{"id": "301234", "name": "..."}],
+                      "plugin_found": "2026-12-16", "last_checked": "2026-12-16", "checks": 2}
+
+  Durumlar
+    PLUGIN_BEKLIYOR  plugin henüz yok, sonraki çalışmalarda tekrar bakılır
+    PLUGIN_VAR       plugin bulundu, ID'ler ve adlar yanına yazıldı
+    PLUGIN_CIKMADI   pending_days içinde plugin çıkmadı, artık bakılmıyor
+  retention_days'ten eski kayıtlar listeden silinir.
+  """
+
+  import csv
+  import io
+  import json
+  import re
+  from datetime import date, datetime
+
+  # ---------------------------------------------------------------- ayarlar --
+  DEFAULTS = {
+      "state_list": "NVD_CVE_Nessus_Plugins",
+      "lookup_instance": "",    # tenable.com'a çıkabilen Nessus CVE Targeted Scan instance'ı
+      "recheck": "true",        # listede bekleyen eski CVE'lere de bak
+      "pending_days": "14",     # bu kadar gün plugin çıkmazsa PLUGIN_CIKMADI
+      "lookup_cap": "150",      # bir çalışmada en fazla kaç CVE kontrol edilsin
+      "retention_days": "45",   # kayıtlar listede kaç gün kalsın (liste boyutu)
+  }
+  PENDING, FOUND, EXPIRED = "PLUGIN_BEKLIYOR", "PLUGIN_VAR", "PLUGIN_CIKMADI"
+  MAX_PLUGINS = 10          # listede tutulan plugin ID sayısı
+  MAX_NAMES = 3             # adı da yazılan plugin sayısı
+  BATCH_SIZE = 40           # lookup bu kadarlık parçalarla yapılır, her parçadan sonra liste kaydedilir
+  NAME_MAX = 100
+  CVE_RE = re.compile(r"^CVE-\d{4}-\d{4,}$")
+  PLUGIN_URL = "https://www.tenable.com/plugins/nessus/"
+
+
+  def get_arg(name):
+      val = demisto.args().get(name)
+      return DEFAULTS[name] if val in (None, "") else str(val)
+
+
+  def as_bool(val):
+      return str(val).strip().lower() in ("true", "yes", "1", "evet")
+
+
+  def to_score(val):
+      try:
+          return float(val)
+      except (TypeError, ValueError):
+          return 0.0
+
+
+  def days_between(a, b):
+      try:
+          return (date.fromisoformat(b) - date.fromisoformat(a)).days
+      except (TypeError, ValueError):
+          return 0
+
+
+  # ------------------------------------------------------------------ girdi --
+  def parse_cves(raw):
+      """cves argümanını okur: NVDDailyReport.CVE nesneleri, JSON metni ya da virgüllü ID'ler."""
+      if raw in (None, "", [], {}):
+          return []
+      if isinstance(raw, str):
+          text = raw.strip()
+          if text[:1] in ("[", "{"):
+              try:
+                  raw = json.loads(text)
+              except ValueError:
+                  raw = text.split(",")
+          else:
+              raw = text.split(",")
+      if isinstance(raw, dict):
+          raw = [raw]
+      out, seen = [], set()
+      for item in raw if isinstance(raw, list) else []:
+          if isinstance(item, str) and item.strip()[:1] == "{":
+              try:
+                  item = json.loads(item)
+              except ValueError:
+                  pass
+          if isinstance(item, dict):
+              cve = item.get("ID") or item.get("CVE") or item.get("id") or ""
+              info = {
+                  "score": to_score(item.get("Score", item.get("CVSS"))),
+                  "severity": item.get("Severity") or "",
+                  "published": (item.get("Published") or "")[:10],
+              }
+          else:
+              cve, info = item, {}
+          cve = str(cve).strip().upper()
+          if CVE_RE.match(cve) and cve not in seen:
+              seen.add(cve)
+              out.append((cve, info))
+      return out
+
+
+  # ------------------------------------------------------------ XSOAR listesi --
+  def load_state(name):
+      res = demisto.executeCommand("getList", {"listName": name})
+      if is_error(res) or not res:
+          return {}
+      content = res[0].get("Contents")
+      if not isinstance(content, str) or not content.strip() or content.startswith("Item not found"):
+          return {}
+      try:
+          data = json.loads(content)
+      except ValueError:
+          raise DemistoException(f"{name} listesi geçerli JSON değil; düzelt ya da sil.")
+      return data if isinstance(data, dict) else {}
+
+
+  def dump_state(state):
+      """Her CVE bir satırda: Lists ekranında okunur kalır, boyut küçük olur."""
+      lines = [f"{json.dumps(c)}:{json.dumps(state[c], ensure_ascii=False, separators=(',', ':'), sort_keys=True)}"
+               for c in sorted(state)]
+      return "{\n" + ",\n".join(lines) + "\n}"
+
+
+  def save_state(name, state):
+      data = dump_state(state)
+      res = demisto.executeCommand("setList", {"listName": name, "listData": data})
+      if is_error(res):
+          res = demisto.executeCommand("createList", {"listName": name, "listData": data})
+          if is_error(res):
+              return f"{name} listesi kaydedilemedi: {get_error(res)}"
+      return ""
+
+
+  def prune(state, today, retention_days):
+      for cve in list(state):
+          e = state[cve]
+          if days_between(e.get("first_seen", today), today) > retention_days:
+              del state[cve]
+
+
+  # -------------------------------------------------------------- plugin ara --
+  def lookup(cves, instance, warnings):
+      """nessus-cve-plugin-lookup çalıştırır, CVE -> sonuç sözlüğü döner.
+      Birden fazla instance cevap verirse Status=ok olan, o da eşitse plugin bulan tercih edilir."""
+      args = {"cve_ids": ",".join(cves)}
+      if instance:
+          args["using"] = instance
+      res = demisto.executeCommand("nessus-cve-plugin-lookup", args)
+      results, errors = {}, []
+      for entry in res or []:
+          if not isinstance(entry, dict):
+              continue
+          if entry.get("Type") == entryTypes["error"]:
+              errors.append(str(entry.get("Contents"))[:300])
+              continue
+          for key, value in (entry.get("EntryContext") or {}).items():
+              if key.split("(")[0] != "NessusCVE.Lookup":
+                  continue
+              for item in value if isinstance(value, list) else [value]:
+                  cve = (item or {}).get("CVE")
+                  if not cve:
+                      continue
+                  old = results.get(cve)
+                  rank = (item.get("Status") == "ok", bool(item.get("HasPlugin")))
+                  if old is None or rank > (old.get("Status") == "ok", bool(old.get("HasPlugin"))):
+                      results[cve] = item
+      if errors and not results:
+          warnings.append("Plugin kontrolü yapılamadı: " + " | ".join(errors))
+      return results
+
+
+  def apply_results(state, due, results, today, pending_days):
+      found_today, failed = [], 0
+      for cve in due:
+          e, item = state[cve], results.get(cve)
+          if not item or item.get("Status") != "ok":
+              failed += 1
+              e["lookup_error"] = ((item or {}).get("Error") or (item or {}).get("Status") or "sonuç yok")[:200]
+              continue
+          e.pop("lookup_error", None)
+          e["last_checked"] = today
+          e["checks"] = e.get("checks", 0) + 1
+          if item.get("HasPlugin"):
+              names = {str(p.get("ID")): (p.get("Name") or "")[:NAME_MAX] for p in item.get("Plugins") or []}
+              ids = [str(p) for p in item.get("PluginIDs") or []]
+              e.update(status=FOUND, plugin_found=today, plugin_count=len(ids),
+                       plugins=[{"id": p, "name": names.get(p, "") if i < MAX_NAMES else ""}
+                                for i, p in enumerate(ids[:MAX_PLUGINS])])
+              found_today.append(cve)
+          elif days_between(e.get("first_seen", today), today) >= pending_days:
+              e["status"] = EXPIRED
+      return found_today, failed
+
+
+  # ------------------------------------------------------------------ çıktı --
+  def plugin_text(e, with_names=True):
+      plugins = e.get("plugins") or []
+      if not plugins:
+          return {PENDING: "Bekliyor", EXPIRED: "Çıkmadı"}.get(e.get("status"), "-")
+      shown = plugins[:MAX_NAMES] if with_names else plugins
+      parts = [f'{p["id"]} {p["name"]}'.strip() if with_names else p["id"] for p in shown]
+      extra = e.get("plugin_count", len(plugins)) - len(shown)
+      return ", ".join(parts) + (f" (+{extra})" if extra > 0 else "")
+
+
+  def context_row(cve, e):
+      return {
+          "CVE": cve,
+          "Score": e.get("score"),
+          "Severity": e.get("severity"),
+          "Published": e.get("published"),
+          "Status": e.get("status"),
+          "HasPlugin": e.get("status") == FOUND,
+          "PluginIDs": [p["id"] for p in e.get("plugins") or []],
+          "Plugins": e.get("plugins") or [],
+          "PluginCount": e.get("plugin_count", 0),
+          "FirstSeen": e.get("first_seen"),
+          "PluginFound": e.get("plugin_found", ""),
+          "LastChecked": e.get("last_checked", ""),
+      }
+
+
+  def md_rows(cves, state):
+      return [{"CVE": c, "Skor": state[c].get("score"), "Durum": state[c].get("status"),
+               "Nessus plugin": plugin_text(state[c])} for c in cves]
+
+
+  def build_csv(state):
+      buf = io.StringIO()
+      w = csv.writer(buf)
+      w.writerow(["CVE", "Score", "Severity", "Published", "Status", "PluginCount", "PluginIDs",
+                  "PluginNames", "FirstSeen", "PluginFound", "LastChecked"])
+      for c, e in sorted(state.items(), key=lambda kv: (-to_score(kv[1].get("score")), kv[0])):
+          plugins = e.get("plugins") or []
+          w.writerow([c, e.get("score"), e.get("severity"), e.get("published"), e.get("status"),
+                      e.get("plugin_count", 0), " ".join(p["id"] for p in plugins),
+                      " | ".join(p["name"] for p in plugins if p["name"]), e.get("first_seen"),
+                      e.get("plugin_found", ""), e.get("last_checked", "")])
+      return buf.getvalue()
+
+
+  # ------------------------------------------------------------------- main --
+  def main():
+      try:
+          today = datetime.now().date().isoformat()
+          list_name = get_arg("state_list")
+          pending_days = int(get_arg("pending_days"))
+          warnings = []
+
+          state = load_state(list_name)
+          incoming = parse_cves(demisto.args().get("cves"))
+          for cve, info in incoming:
+              e = state.get(cve)
+              if e is None:
+                  state[cve] = {**info, "first_seen": today, "status": PENDING, "plugins": [],
+                                "plugin_count": 0, "checks": 0, "last_checked": ""}
+              else:
+                  for k, v in info.items():
+                      if v and not e.get(k):
+                          e[k] = v
+          prune(state, today, int(get_arg("retention_days")))
+          incoming_ids = [c for c, _ in incoming]
+          incoming_set = set(incoming_ids)
+
+          def waiting(c):
+              return state[c].get("status") == PENDING and state[c].get("last_checked") != today
+
+          due = [c for c in incoming_ids if waiting(c)]
+          if as_bool(get_arg("recheck")):
+              older = [c for c in state if c not in incoming_set and waiting(c)]
+              older.sort(key=lambda c: (state[c].get("last_checked") or "", -to_score(state[c].get("score"))))
+              due += older
+          due = due[: int(get_arg("lookup_cap"))]
+
+          # Yeni CVE'ler lookup'tan önce listeye yazılır: lookup yarıda kalsa da kaybolmazlar.
+          err = save_state(list_name, state)
+          found_today, failed, answered = [], 0, False
+          for i in range(0, len(due), BATCH_SIZE):
+              batch = due[i:i + BATCH_SIZE]
+              results = lookup(batch, get_arg("lookup_instance"), warnings)
+              answered = answered or bool(results)
+              f, n = apply_results(state, batch, results, today, pending_days)
+              found_today += f
+              failed += n
+              err = save_state(list_name, state)
+          if failed and answered:
+              warnings.append(f"{failed} CVE için plugin kontrolü sonuç vermedi, "
+                              "sonraki çalışmada tekrar denenecek.")
+          if err:
+              warnings.append(err)
+
+          counts = {s: sum(1 for e in state.values() if e.get("status") == s) for s in (PENDING, FOUND, EXPIRED)}
+          today_rows = sorted(incoming_ids, key=lambda c: (-to_score(state[c].get("score")), c))
+          found_old = sorted([c for c in found_today if c not in incoming_set],
+                             key=lambda c: -to_score(state[c].get("score")))
+          today_with_plugin = sum(1 for c in incoming_ids if state[c].get("status") == FOUND)
+          summary = (f"Bugünkü CVE: {len(incoming_ids)} (plugin'i olan {today_with_plugin}). "
+                     f"Kontrol edilen: {len(due)}, plugin bulunan: {len(found_today)}. "
+                     f"{list_name} listesinde: {counts[FOUND]} plugin var, {counts[PENDING]} bekliyor, "
+                     f"{counts[EXPIRED]} çıkmadı.")
+
+          headers = ["CVE", "Skor", "Durum", "Nessus plugin"]
+          md = tableToMarkdown(f"Nessus plugin kontrolü - {today}", md_rows(today_rows, state), headers=headers)
+          if found_old:
+              md += "\n" + tableToMarkdown("Daha önce gelen, plugin'i bugün çıkan CVE'ler",
+                                           md_rows(found_old, state), headers=headers)
+          md += f"\n\n{summary}"
+          if warnings:
+              md += "\n\n**Uyarı:** " + " | ".join(warnings)
+
+          return_results(CommandResults(
+              readable_output=md,
+              outputs_prefix="NessusPluginCheck",
+              outputs={
+                  "Date": today,
+                  "Summary": summary,
+                  "Counts": counts,
+                  "FoundToday": found_today,
+                  "CVE": [context_row(c, state[c]) for c in today_rows + found_old],
+              },
+          ))
+          return_results(fileResult(f"nvd_nessus_plugin_{today}.csv", build_csv(state)))
+
+          if err:
+              return_error(err)
+
+      except Exception as e:  # noqa: BLE001
+          return_error(f"CVENessusPluginCheck hata: {e}")
+
+
+  if __name__ in ("__main__", "__builtin__", "builtins"):
+      main()
+type: python
+subtype: python3
+dockerimage: demisto/python3:3.12.13.10116658
+tags:
+- Vulnerability Management
+enabled: true
+scripttarget: 0
+runas: DBotWeakRole
+dependson:
+  must:
+  - '|||nessus-cve-plugin-lookup'
+args:
+- name: cves
+  description: "Kontrol edilecek CVE'ler. Playbook'ta ${NVDDailyReport.CVE} verilir (ID, Score, Severity, Published okunur); virgüllü CVE ID listesi de olur. Boşsa yalnızca listede bekleyenlere bakılır."
+  isArray: true
+- name: state_list
+  description: "Sonuçların yazıldığı XSOAR listesinin adı (JSON)."
+  defaultValue: "NVD_CVE_Nessus_Plugins"
+- name: lookup_instance
+  description: "tenable.com'a çıkabilen Nessus CVE Targeted Scan instance'ı (boşsa tüm instance'lar)."
+- name: recheck
+  description: "Listede plugin bekleyen eski CVE'lere de bak."
+  defaultValue: "true"
+  auto: PREDEFINED
+  predefined:
+  - 'true'
+  - 'false'
+- name: pending_days
+  description: "Bu kadar gün plugin çıkmazsa CVE PLUGIN_CIKMADI olur, artık bakılmaz."
+  defaultValue: "14"
+- name: lookup_cap
+  description: "Bir çalışmada kontrol edilecek maksimum CVE (bugün gelenler önce)."
+  defaultValue: "150"
+- name: retention_days
+  description: "Kayıtların listede tutulacağı gün (liste boyutunu sınırlar)."
+  defaultValue: "45"
+outputs:
+- contextPath: NessusPluginCheck.Date
+  type: String
+  description: Çalışma tarihi.
+- contextPath: NessusPluginCheck.Summary
+  type: String
+  description: Özet.
+- contextPath: NessusPluginCheck.Counts
+  type: Unknown
+  description: Listedeki durumlara göre CVE sayıları.
+- contextPath: NessusPluginCheck.FoundToday
+  type: Unknown
+  description: Plugin'i bu çalışmada bulunan CVE'ler.
+- contextPath: NessusPluginCheck.CVE.CVE
+  type: String
+  description: CVE ID.
+- contextPath: NessusPluginCheck.CVE.Score
+  type: Number
+  description: CVSS skoru.
+- contextPath: NessusPluginCheck.CVE.Status
+  type: String
+  description: PLUGIN_VAR, PLUGIN_BEKLIYOR ya da PLUGIN_CIKMADI.
+- contextPath: NessusPluginCheck.CVE.HasPlugin
+  type: Boolean
+  description: Nessus plugin'i var mı.
+- contextPath: NessusPluginCheck.CVE.PluginIDs
+  type: Unknown
+  description: Nessus plugin ID'leri (en fazla 10; adı yazılan ilk 3).
+- contextPath: NessusPluginCheck.CVE.Plugins
+  type: Unknown
+  description: Plugin ID ve adları.
+- contextPath: NessusPluginCheck.CVE.PluginCount
+  type: Number
+  description: Toplam plugin sayısı.
+- contextPath: NessusPluginCheck.CVE.PluginFound
+  type: String
+  description: Plugin'in bulunduğu tarih.
+fromversion: 6.10.0
+tests:
+- No tests
