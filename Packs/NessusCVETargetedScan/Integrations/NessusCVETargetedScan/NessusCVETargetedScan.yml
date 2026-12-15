@@ -1,0 +1,548 @@
+commonfields:
+  id: NessusCVETargetedScan
+  version: -1
+name: NessusCVETargetedScan
+display: Nessus CVE Targeted Scan
+category: Vulnerability Management
+description: Checks tenable.com for Nessus plugins covering given CVEs, writes the CVE list into the dynamic plugin filter of a Nessus Manager Advanced Dynamic Scan policy and launches the scan.
+sectionorder:
+- Connect
+- Collect
+configuration:
+- display: Nessus Manager URL (e.g. https://nessus.local:8834)
+  name: url
+  type: 0
+  required: false
+  section: Connect
+  additionalinfo: Leave empty on an instance used only for tenable.com lookups.
+- display: Access Key
+  displaypassword: Secret Key
+  name: api_keys
+  type: 9
+  required: false
+  section: Connect
+- display: Dynamic scan policy ID
+  name: policy_id
+  type: 0
+  required: false
+  section: Collect
+  additionalinfo: 'Advanced Dynamic Scan policy with a placeholder filter: CVE is equal to CVE-2021-44228 (Match Any).'
+- display: Scan ID
+  name: scan_id
+  type: 0
+  required: false
+  section: Collect
+  additionalinfo: Scan that uses the policy above.
+- display: Enable tenable.com plugin lookup
+  name: enable_lookup
+  type: 8
+  required: false
+  defaultvalue: 'true'
+  section: Collect
+  additionalinfo: Requires internet access to www.tenable.com.
+- display: tenable.com base URL
+  name: tenable_url
+  type: 0
+  required: false
+  defaultvalue: https://www.tenable.com
+  section: Connect
+- display: Trust any certificate (not secure)
+  name: insecure
+  type: 8
+  required: false
+  section: Connect
+- display: Use system proxy settings
+  name: proxy
+  type: 8
+  required: false
+  section: Connect
+script:
+  type: python
+  subtype: python3
+  dockerimage: demisto/python3:3.12.13.10116658
+  runonce: false
+  script: |
+    """
+    Nessus CVE Targeted Scan - Cortex XSOAR 8 custom integration (Python 3)
+
+    Komutlar
+      nessus-cve-plugin-lookup      CVE'ler için tenable.com'da Nessus plugin'i var mı bakar
+      nessus-targeted-scan-run      Advanced Dynamic Scan policy'sindeki CVE filtresini günceller,
+                                    isteğe bağlı olarak taramayı başlatır
+      nessus-policy-cve-filter-get  Policy'deki mevcut CVE filtresini ve tarama durumunu gösterir
+
+    Nessus tarafında bir kez yapılacaklar
+      1. Policies > New Policy > Advanced Dynamic Scan. Dynamic Plugins sekmesinde
+         "Match Any" seç ve tek bir filtre ekle: CVE / is equal to / CVE-2021-44228
+         (yer tutucu; entegrasyon bunu her çalışmada kendi CVE listesiyle değiştirir).
+         Credential'ları bu policy'ye ekle.
+      2. Bu policy'yi kullanan bir tarama oluştur, hedefleri gir, schedule kapalı kalsın.
+      3. Policy ID ve Scan ID'yi entegrasyon ayarlarına yaz (URL'deki sayılar).
+
+    Not: Nessus Manager'ın dokümante API'sinde CVE -> plugin araması olmadığı için plugin
+    kontrolü tenable.com/cve/<CVE>/plugins sayfasından yapılır. Nessus API'si yalnızca
+    policy güncelleme ve tarama başlatma için kullanılır.
+    """
+
+    import copy
+    import html as html_lib
+    import json
+    import re
+    import time
+
+    import urllib3
+
+    urllib3.disable_warnings()
+
+    CVE_RE = re.compile(r"^(?:CVE-)?\d{4}-\d{4,}$", re.I)
+    PLUGIN_LINK_RE = re.compile(
+        r'<a\b[^>]*href="(?:https?://[a-z0-9.-]*tenable\.com)?/plugins/nessus/(\d+)/?"[^>]*>(.*?)</a>',
+        re.S | re.I,
+    )
+    PLUGIN_ID_RE = re.compile(r'/plugins/nessus/(\d+)(?=["/?#\\\s])')
+    TAG_RE = re.compile(r"<[^>]+>")
+    NO_CHANGE_CREDENTIALS = {"add": {}, "edit": {}, "delete": []}
+    BUSY_STATUSES = {"running", "pending", "processing", "resuming", "pausing", "paused", "stopping"}
+    USER_AGENT = "Mozilla/5.0 (compatible; XSOAR-NessusCVETargetedScan/1.0)"
+    TEST_CVE = "CVE-2021-44228"
+
+
+    # ------------------------------------------------------------------ clients --
+    class NessusClient(BaseClient):
+        def __init__(self, base_url, access_key, secret_key, verify, proxy):
+            super().__init__(
+                base_url=base_url.rstrip("/"),
+                verify=verify,
+                proxy=proxy,
+                headers={
+                    "X-ApiKeys": f"accessKey={access_key}; secretKey={secret_key}",
+                    "Content-Type": "application/json",
+                    "Accept": "application/json",
+                },
+            )
+
+        def get_policy(self, policy_id):
+            return self._http_request("GET", f"/policies/{policy_id}", timeout=60)
+
+        def put_policy(self, policy_id, body):
+            return self._http_request("PUT", f"/policies/{policy_id}", json_data=body,
+                                      resp_type="response", timeout=60)
+
+        def get_scan(self, scan_id):
+            return self._http_request("GET", f"/scans/{scan_id}", timeout=60)
+
+        def launch_scan(self, scan_id):
+            return self._http_request("POST", f"/scans/{scan_id}/launch", json_data={}, timeout=60)
+
+
+    class TenableSiteClient(BaseClient):
+        def __init__(self, base_url, verify, proxy):
+            super().__init__(base_url=base_url.rstrip("/"), verify=verify, proxy=proxy,
+                             headers={"User-Agent": USER_AGENT, "Accept": "text/html"})
+
+        def cve_plugins_page(self, cve):
+            resp = self._http_request("GET", f"/cve/{cve}/plugins", resp_type="response",
+                                      ok_codes=(200, 404), timeout=30)
+            return resp.status_code, resp.text
+
+
+    # ------------------------------------------------------------ lookup logic --
+    def parse_nessus_plugins(page):
+        """Sayfadaki /plugins/nessus/<id> linklerinden plugin ID ve adlarını çıkarır.
+        Web App Scanning (/plugins/was/) ve NNM plugin'leri dahil edilmez."""
+        plugins = {}
+        for pid, inner in PLUGIN_LINK_RE.findall(page):
+            name = html_lib.unescape(TAG_RE.sub("", inner)).strip()
+            if name.isdigit():
+                name = ""
+            if not plugins.get(pid):
+                plugins[pid] = name
+        for pid in PLUGIN_ID_RE.findall(page):
+            plugins.setdefault(pid, "")
+        return plugins
+
+
+    def lookup_cves(site, cves, delay):
+        results = []
+        for i, cve in enumerate(cves):
+            item = {"CVE": cve, "HasPlugin": False, "PluginIDs": [], "Plugins": [], "Status": "ok"}
+            if not CVE_RE.match(cve) or not cve.startswith("CVE-"):
+                item["Status"] = "invalid"
+                results.append(item)
+                continue
+            try:
+                code, page = site.cve_plugins_page(cve)
+                if code == 200:
+                    if cve.lower() not in page.lower():
+                        item["Status"] = "unexpected_page"
+                    else:
+                        plugins = parse_nessus_plugins(page)
+                        ids = sorted(plugins, key=int)
+                        item.update({
+                            "HasPlugin": bool(ids),
+                            "PluginIDs": ids,
+                            "Plugins": [{"ID": p, "Name": plugins[p]} for p in ids],
+                        })
+                # 404: tenable.com bu CVE'yi henüz tanımıyor -> plugin yok
+            except Exception as e:  # noqa: BLE001
+                item["Status"] = "error"
+                item["Error"] = str(e)[:300]
+            results.append(item)
+            if delay and i < len(cves) - 1:
+                time.sleep(delay)
+        return results
+
+
+    # ------------------------------------------------------- policy CVE filter --
+    def _cve_field(item):
+        """Filtre nesnesinde CVE değerini tutan alanı bulur: (anahtar, liste_mi, değer)."""
+        for key, val in item.items():
+            if isinstance(val, str) and CVE_RE.match(val.strip()):
+                return key, False, val.strip()
+            if isinstance(val, list) and len(val) == 1 and isinstance(val[0], str) and CVE_RE.match(val[0].strip()):
+                return key, True, val[0].strip()
+        return None
+
+
+    def find_cve_filter_lists(obj, path=()):
+        """CVE değeri taşıyan filtre nesnelerinden oluşan listeleri bulur. Alan adlarına
+        bağlı değildir; böylece Nessus sürümleri arasındaki JSON farklarından etkilenmez."""
+        found = []
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                if k == "credentials":
+                    continue
+                found.extend(find_cve_filter_lists(v, path + (k,)))
+        elif isinstance(obj, list):
+            if any(isinstance(it, dict) and _cve_field(it) for it in obj):
+                found.append((path, obj))
+            for i, v in enumerate(obj):
+                found.extend(find_cve_filter_lists(v, path + (i,)))
+        return found
+
+
+    def current_policy_cves(policy):
+        lists = find_cve_filter_lists(policy)
+        values = []
+        for _, lst in lists:
+            for it in lst:
+                if isinstance(it, dict):
+                    f = _cve_field(it)
+                    if f:
+                        values.append(f[2])
+        return lists, values
+
+
+    def set_policy_cves(policy, cves):
+        lists = find_cve_filter_lists(policy)
+        if len(lists) != 1:
+            raise DemistoException(
+                f"Policy'de CVE filtre listesi bulunamadı ya da birden fazla bulundu ({len(lists)}). "
+                "Policy'nin Dynamic Plugins sekmesinde 'CVE is equal to CVE-2021-44228' gibi tek bir "
+                "yer tutucu filtre olmalı. Yapıyı görmek için !nessus-policy-cve-filter-get raw=true çalıştır."
+            )
+        path, lst = lists[0]
+        template = next(it for it in lst if isinstance(it, dict) and _cve_field(it))
+        key, as_list, sample = _cve_field(template)
+        with_prefix = sample.upper().startswith("CVE-")
+        others = [it for it in lst if not (isinstance(it, dict) and _cve_field(it))]
+        new_items = []
+        for cve in cves:
+            value = cve if with_prefix else cve[4:]
+            item = copy.deepcopy(template)
+            item[key] = [value] if as_list else value
+            new_items.append(item)
+        lst[:] = new_items + others
+        return path, len(others)
+
+
+    def scan_status(nessus, scan_id):
+        info = (nessus.get_scan(scan_id) or {}).get("info") or {}
+        return str(info.get("status") or "").lower(), info
+
+
+    # ----------------------------------------------------------------- commands --
+    def get_clients(params):
+        verify = not argToBoolean(params.get("insecure", False))
+        proxy = argToBoolean(params.get("proxy", False))
+        nessus = None
+        if params.get("url"):
+            creds = params.get("api_keys") or {}
+            nessus = NessusClient(params["url"], creds.get("identifier", ""), creds.get("password", ""),
+                                  verify, proxy)
+        site = None
+        if argToBoolean(params.get("enable_lookup", True)):
+            site = TenableSiteClient(params.get("tenable_url") or "https://www.tenable.com", True, proxy)
+        return nessus, site
+
+
+    def require(obj, what):
+        if obj is None:
+            raise DemistoException(f"Bu instance'ta {what} yapılandırılmamış.")
+        return obj
+
+
+    def lookup_command(site, args):
+        site = require(site, "tenable.com plugin araması")
+        cves = [c.strip().upper() for c in argToList(args.get("cve_ids")) if c.strip()]
+        delay = float(args.get("delay") or 0.5)
+        results = lookup_cves(site, cves, delay)
+        table = [{
+            "CVE": r["CVE"],
+            "Plugin var": r["HasPlugin"],
+            "Plugin ID'leri": ", ".join(r["PluginIDs"][:15]) + (" ..." if len(r["PluginIDs"]) > 15 else ""),
+            "Durum": r["Status"],
+        } for r in results]
+        return CommandResults(
+            outputs_prefix="NessusCVE.Lookup",
+            outputs_key_field="CVE",
+            outputs=results,
+            readable_output=tableToMarkdown("tenable.com Nessus plugin kontrolü", table,
+                                            headers=["CVE", "Plugin var", "Plugin ID'leri", "Durum"]),
+        )
+
+
+    def targeted_scan_command(nessus, params, args):
+        nessus = require(nessus, "Nessus bağlantısı")
+        policy_id = args.get("policy_id") or params.get("policy_id")
+        scan_id = args.get("scan_id") or params.get("scan_id")
+        if not policy_id or not scan_id:
+            raise DemistoException("policy_id ve scan_id gerekli (instance ayarı ya da argüman).")
+        launch = argToBoolean(args.get("launch", True))
+        max_cves = int(args.get("max_cves") or 200)
+        cves = []
+        for c in argToList(args.get("cve_ids")):
+            c = c.strip().upper()
+            if c and c.startswith("CVE-") and CVE_RE.match(c) and c not in cves:
+                cves.append(c)
+        cves = cves[:max_cves]
+        out = {"ScanID": scan_id, "PolicyID": policy_id, "CVEs": cves, "Launched": False,
+               "PolicyUpdated": False, "ScanUUID": "", "Status": "", "Message": ""}
+        if not cves:
+            out.update(Status="skipped", Message="Geçerli CVE yok.")
+            return _scan_result(out)
+
+        status, info = scan_status(nessus, scan_id)
+        if status in BUSY_STATUSES:
+            out.update(Status="busy", Message=f"Tarama şu an '{status}' durumunda; policy değiştirilmedi.")
+            return _scan_result(out)
+
+        policy = nessus.get_policy(policy_id)
+        body = copy.deepcopy(policy)
+        set_policy_cves(body, cves)
+        if "credentials" in body:
+            # Nessus düzenleme formatında boş add/edit/delete "değişiklik yok" demek;
+            # böylece GET ile dönen credential yapısı geri yazılmıyor.
+            body["credentials"] = copy.deepcopy(NO_CHANGE_CREDENTIALS)
+        nessus.put_policy(policy_id, body)
+
+        _, written = current_policy_cves(nessus.get_policy(policy_id))
+        written_norm = {w.upper() if w.upper().startswith("CVE-") else f"CVE-{w}" for w in written}
+        missing = [c for c in cves if c not in written_norm]
+        if missing:
+            raise DemistoException(
+                f"Policy güncellendi ama {len(missing)} CVE doğrulamada görünmüyor "
+                f"(örnek: {', '.join(missing[:5])}). Tarama başlatılmadı."
+            )
+        out["PolicyUpdated"] = True
+
+        policy_name = ((policy.get("settings") or {}).get("name") or "").strip()
+        scan_policy = str(info.get("policy") or "").strip()
+        if policy_name and scan_policy and policy_name != scan_policy:
+            out["Message"] = (f"Uyarı: tarama '{scan_policy}' policy'sini kullanıyor gibi görünüyor, "
+                              f"güncellenen policy '{policy_name}'. ")
+
+        if not launch:
+            out.update(Status="policy_only", Message=out["Message"] + "Policy güncellendi, tarama başlatılmadı (launch=false).")
+            return _scan_result(out)
+
+        res = nessus.launch_scan(scan_id) or {}
+        out.update(Launched=True, ScanUUID=res.get("scan_uuid", ""), Status="launched",
+                   Message=out["Message"] + f"{len(cves)} CVE için tarama başlatıldı.")
+        return _scan_result(out)
+
+
+    def _scan_result(out):
+        md = tableToMarkdown("Nessus hedefli tarama", {k: v for k, v in out.items() if k != "CVEs"})
+        md += f"\n\nCVE'ler ({len(out['CVEs'])}): {', '.join(out['CVEs'][:50])}"
+        if len(out["CVEs"]) > 50:
+            md += " ..."
+        return CommandResults(outputs_prefix="NessusCVE.Scan", outputs_key_field="ScanID",
+                              outputs=out, readable_output=md)
+
+
+    def policy_filter_get_command(nessus, params, args):
+        nessus = require(nessus, "Nessus bağlantısı")
+        policy_id = args.get("policy_id") or params.get("policy_id")
+        scan_id = args.get("scan_id") or params.get("scan_id")
+        policy = nessus.get_policy(policy_id)
+        lists, values = current_policy_cves(policy)
+        out = {"PolicyID": policy_id,
+               "PolicyName": (policy.get("settings") or {}).get("name", ""),
+               "FilterListsFound": len(lists),
+               "FilterPath": "/".join(str(p) for p in lists[0][0]) if lists else "",
+               "CVEs": values}
+        if scan_id:
+            status, info = scan_status(nessus, scan_id)
+            out.update(ScanID=scan_id, ScanStatus=status, ScanPolicy=info.get("policy", ""))
+        md = tableToMarkdown("Policy CVE filtresi", {k: v for k, v in out.items() if k != "CVEs"})
+        md += f"\n\nCVE'ler ({len(values)}): {', '.join(values[:100])}"
+        results = [CommandResults(outputs_prefix="NessusCVE.Policy", outputs_key_field="PolicyID",
+                                  outputs=out, readable_output=md)]
+        if argToBoolean(args.get("raw", False)):
+            safe = copy.deepcopy(policy)
+            safe.pop("credentials", None)
+            results.append(CommandResults(readable_output="```json\n" + json.dumps(safe, indent=1)[:60000] + "\n```"))
+        return results
+
+
+    def test_module(nessus, site, params):
+        if nessus is None and site is None:
+            return "Ne Nessus URL'si girilmiş ne de tenable.com araması açık."
+        if nessus is not None:
+            if not params.get("policy_id") or not params.get("scan_id"):
+                return "Nessus için Policy ID ve Scan ID gerekli."
+            scan_status(nessus, params["scan_id"])
+            lists, _ = current_policy_cves(nessus.get_policy(params["policy_id"]))
+            if len(lists) != 1:
+                return ("Nessus bağlantısı tamam ama policy'de tek bir CVE filtre listesi bulunamadı "
+                        f"({len(lists)}). Dynamic Plugins'e 'CVE is equal to {TEST_CVE}' filtresini ekle.")
+        if site is not None:
+            r = lookup_cves(site, [TEST_CVE], 0)[0]
+            if r["Status"] != "ok" or not r["HasPlugin"]:
+                return (f"tenable.com araması beklenen sonucu vermedi ({TEST_CVE}: {r['Status']} "
+                        f"{r.get('Error', '')}). Sayfa yapısı değişmiş ya da internet erişimi yok olabilir.")
+        return "ok"
+
+
+    def main():
+        params = demisto.params()
+        args = demisto.args()
+        command = demisto.command()
+        try:
+            nessus, site = get_clients(params)
+            if command == "test-module":
+                return_results(test_module(nessus, site, params))
+            elif command == "nessus-cve-plugin-lookup":
+                return_results(lookup_command(site, args))
+            elif command == "nessus-targeted-scan-run":
+                return_results(targeted_scan_command(nessus, params, args))
+            elif command == "nessus-policy-cve-filter-get":
+                return_results(policy_filter_get_command(nessus, params, args))
+            else:
+                raise NotImplementedError(f"{command} desteklenmiyor")
+        except Exception as e:  # noqa: BLE001
+            return_error(f"{command} başarısız: {e}")
+
+
+    if __name__ in ("__main__", "__builtin__", "builtins"):
+        main()
+  commands:
+  - name: nessus-cve-plugin-lookup
+    description: Checks tenable.com/cve/<CVE>/plugins for Nessus plugins (Web App Scanning plugins are ignored).
+    arguments:
+    - name: cve_ids
+      description: Comma-separated CVE IDs.
+      required: true
+      isArray: true
+    - name: delay
+      description: Seconds to wait between requests.
+      required: false
+      defaultValue: '0.5'
+    outputs:
+    - contextPath: NessusCVE.Lookup.CVE
+      type: String
+      description: CVE ID.
+    - contextPath: NessusCVE.Lookup.HasPlugin
+      type: Boolean
+      description: Whether a Nessus plugin exists.
+    - contextPath: NessusCVE.Lookup.PluginIDs
+      type: Unknown
+      description: Nessus plugin IDs.
+    - contextPath: NessusCVE.Lookup.Plugins
+      type: Unknown
+      description: Plugin ID and name pairs.
+    - contextPath: NessusCVE.Lookup.Status
+      type: String
+      description: ok, error, invalid or unexpected_page.
+  - name: nessus-targeted-scan-run
+    description: Writes the CVEs into the policy's dynamic CVE filter, verifies the change and launches the scan.
+    execution: true
+    arguments:
+    - name: cve_ids
+      description: Comma-separated CVE IDs.
+      required: true
+      isArray: true
+    - name: launch
+      description: false only updates the policy.
+      required: false
+      defaultValue: 'true'
+      auto: PREDEFINED
+      predefined:
+      - 'true'
+      - 'false'
+    - name: max_cves
+      description: Maximum CVEs per scan.
+      required: false
+      defaultValue: '200'
+    - name: policy_id
+      description: Overrides the instance policy ID.
+      required: false
+    - name: scan_id
+      description: Overrides the instance scan ID.
+      required: false
+    outputs:
+    - contextPath: NessusCVE.Scan.ScanID
+      type: String
+      description: Scan ID.
+    - contextPath: NessusCVE.Scan.PolicyID
+      type: String
+      description: Policy ID.
+    - contextPath: NessusCVE.Scan.CVEs
+      type: Unknown
+      description: CVEs written to the filter.
+    - contextPath: NessusCVE.Scan.PolicyUpdated
+      type: Boolean
+      description: Whether the policy was updated and verified.
+    - contextPath: NessusCVE.Scan.Launched
+      type: Boolean
+      description: Whether the scan was launched.
+    - contextPath: NessusCVE.Scan.ScanUUID
+      type: String
+      description: UUID of the launched scan.
+    - contextPath: NessusCVE.Scan.Status
+      type: String
+      description: launched, policy_only, busy or skipped.
+    - contextPath: NessusCVE.Scan.Message
+      type: String
+      description: Details.
+  - name: nessus-policy-cve-filter-get
+    description: Shows the CVEs currently in the policy's dynamic filter and the scan status.
+    arguments:
+    - name: policy_id
+      description: Overrides the instance policy ID.
+      required: false
+    - name: scan_id
+      description: Overrides the instance scan ID.
+      required: false
+    - name: raw
+      description: Also print the policy JSON without credentials.
+      required: false
+      defaultValue: 'false'
+      auto: PREDEFINED
+      predefined:
+      - 'true'
+      - 'false'
+    outputs:
+    - contextPath: NessusCVE.Policy.PolicyID
+      type: String
+      description: Policy ID.
+    - contextPath: NessusCVE.Policy.CVEs
+      type: Unknown
+      description: CVEs in the filter.
+    - contextPath: NessusCVE.Policy.ScanStatus
+      type: String
+      description: Scan status.
+fromversion: 6.10.0
+tests:
+- No tests

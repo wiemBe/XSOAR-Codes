@@ -1,0 +1,13 @@
+{
+  "name": "Nessus CVE Targeted Scan",
+  "description": "NVD'deki yüksek/kritik CVE'leri takip eder, tenable.com'da Nessus plugin'i çıkınca Nessus Manager'da hedefli tarama başlatır ve günlük rapor maili gönderir.",
+  "support": "community",
+  "currentVersion": "1.0.0",
+  "author": "wiemBe",
+  "created": "2026-12-15T00:00:00Z",
+  "categories": ["Vulnerability Management"],
+  "tags": ["CVE", "Nessus", "NVD"],
+  "useCases": [],
+  "keywords": ["nessus", "tenable", "nvd", "cve"],
+  "marketplaces": ["xsoar"]
+}

@@ -1,0 +1,99 @@
+commonfields:
+  id: NVDDailyHighCVEReport
+  version: -1
+name: NVDDailyHighCVEReport
+comment: NVD'den yüksek/kritik CVE'leri çeker, tenable.com'da Nessus plugin'i arar, plugin'i çıkanlar için hedefli Nessus taraması başlatır ve günlük HTML rapor maili gönderir.
+script: '-'
+type: python
+subtype: python3
+dockerimage: demisto/python3:3.12.13.10116658
+tags:
+- Vulnerability Management
+enabled: true
+args:
+- name: to
+  description: "Mail alıcıları (virgülle ayrılmış)."
+  defaultValue: "soc@sirket.com.tr"
+- name: history
+  description: "NVD'den kaç günlük CVE çekilecek (ör. 3 days)."
+  defaultValue: "3 days"
+- name: min_score
+  description: "Raporlanacak minimum CVSS skoru."
+  defaultValue: "7.0"
+- name: cvss_severity
+  description: "NVD tarafı severity filtresi. Boş bırak; eşik script'te uygulanır."
+- name: cvss_versions
+  description: "nvd-get-indicators için CVSS sürümleri."
+  defaultValue: "CVSS v4,CVSS v3"
+- name: limit
+  description: "NVD'den alınacak maksimum kayıt."
+  defaultValue: "2000"
+- name: state_list
+  description: "Takip durumunun tutulduğu XSOAR listesinin adı."
+  defaultValue: "NVD_CVE_Tracking"
+- name: nvd_instance
+  description: "NVD Feed 2.0 instance adı (boşsa varsayılan)."
+- name: mail_instance
+  description: "send-mail instance adı (boşsa varsayılan)."
+- name: lookup_instance
+  description: "tenable.com'a çıkabilen Nessus CVE Targeted Scan instance'ı."
+- name: nessus_instance
+  description: "Nessus Manager'a erişen Nessus CVE Targeted Scan instance'ı."
+- name: auto_scan
+  description: "Plugin'i bulunan CVE'ler için taramayı otomatik başlat."
+  defaultValue: "true"
+  auto: PREDEFINED
+  predefined:
+  - 'true'
+  - 'false'
+- name: scan_delay_days
+  description: "Plugin bulunduktan sonra taramadan önce beklenecek gün."
+  defaultValue: "1"
+- name: pending_days
+  description: "Plugin beklemekten vazgeçmeden önceki gün sayısı."
+  defaultValue: "14"
+- name: lookup_cap
+  description: "Bir çalışmada kontrol edilecek maksimum CVE."
+  defaultValue: "150"
+- name: max_cves_per_scan
+  description: "Bir taramaya girecek maksimum CVE."
+  defaultValue: "200"
+- name: retention_days
+  description: "Kapanmış kayıtların listede tutulacağı gün."
+  defaultValue: "90"
+- name: send_empty
+  description: "Yeni CVE yokken de mail gönder."
+  defaultValue: "true"
+  auto: PREDEFINED
+  predefined:
+  - 'true'
+  - 'false'
+outputs:
+- contextPath: NVDDailyReport.Date
+  type: String
+  description: Rapor tarihi.
+- contextPath: NVDDailyReport.Summary
+  type: String
+  description: Özet.
+- contextPath: NVDDailyReport.Counts
+  type: Unknown
+  description: Durumlara göre CVE sayıları.
+- contextPath: NVDDailyReport.NewCVEs
+  type: Unknown
+  description: Bu raporda ilk kez bildirilen CVE'ler.
+- contextPath: NVDDailyReport.PluginFoundToday
+  type: Unknown
+  description: Plugin'i bugün bulunan CVE'ler.
+- contextPath: NVDDailyReport.Scan
+  type: Unknown
+  description: Nessus tarama sonucu.
+dependson:
+  must:
+  - '|||nvd-get-indicators'
+  - '|||nessus-cve-plugin-lookup'
+  - '|||nessus-targeted-scan-run'
+  - '|||send-mail'
+timeout: 30m
+fromversion: 6.10.0
+tests:
+- No tests
