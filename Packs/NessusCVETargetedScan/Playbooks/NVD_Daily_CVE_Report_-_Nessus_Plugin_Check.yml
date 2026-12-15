@@ -1,7 +1,7 @@
 id: NVD Daily CVE Report - Nessus Plugin Check
 version: -1
 name: NVD Daily CVE Report - Nessus Plugin Check
-description: "NVDDailyHighCVEReport ile NVD'deki yüksek/kritik CVE'leri raporlar, ardından CVENessusPluginCheck ile Nessus plugin'i olup olmadığına bakar ve sonucu NVD_CVE_Nessus_Plugins listesinde CVE'nin yanına yazar. Günlük job'a bağlanır."
+description: "NVDDailyHighCVEReport'u çalıştırır: NVD'deki yüksek/kritik CVE'leri çeker, tenable.com'da Nessus plugin'i arar, sonucu NVD_CVE_Tracking listesine yazar, plugin'i çıkanlar için (auto_scan=true ise) hedefli Nessus taraması başlatır ve plugin sütunlu rapor maili gönderir. Günlük job'a bağlanır."
 starttaskid: "0"
 tasks:
   "0":
@@ -43,14 +43,14 @@ tasks:
       id: f5eecc9e-535f-426c-84c6-ad194c19c32a
       version: -1
       name: NVD günlük CVE raporu
-      description: NVD'den CVSS eşiğinin üzerindeki yeni CVE'leri çeker, mail gönderir. Çıktı NVDDailyReport.CVE.
+      description: NVD'den CVSS eşiğinin üzerindeki CVE'leri çeker, Nessus plugin'i arar, NVD_CVE_Tracking listesine yazar, rapor maili gönderir. Tarama hazır değilse auto_scan=false ver.
       scriptName: NVDDailyHighCVEReport
       type: regular
       iscommand: false
       brand: ""
     nexttasks:
       '#none#':
-      - "2"
+      - "3"
     scriptarguments: {}
     separatecontext: false
     continueonerror: true
@@ -60,43 +60,6 @@ tasks:
         "position": {
           "x": 450,
           "y": 200
-        }
-      }
-    note: false
-    timertriggers: []
-    ignoreworker: false
-    skipunavailable: false
-    quietmode: 0
-    isoversize: false
-    isautoswitchedtoquietmode: false
-  "2":
-    id: "2"
-    taskid: f0c27a09-d5b2-488a-b24d-e9575cdab7f8
-    type: regular
-    task:
-      id: f0c27a09-d5b2-488a-b24d-e9575cdab7f8
-      version: -1
-      name: Nessus plugin kontrolü
-      description: Raporlanan CVE'ler ve listede bekleyenler için tenable.com'da Nessus plugin'i arar, sonucu NVD_CVE_Nessus_Plugins listesine yazar.
-      scriptName: CVENessusPluginCheck
-      type: regular
-      iscommand: false
-      brand: ""
-    nexttasks:
-      '#none#':
-      - "3"
-    scriptarguments:
-      cves:
-        complex:
-          root: NVDDailyReport.CVE
-    separatecontext: false
-    continueonerror: false
-    continueonerrortype: ""
-    view: |-
-      {
-        "position": {
-          "x": 450,
-          "y": 380
         }
       }
     note: false
@@ -124,7 +87,7 @@ tasks:
       {
         "position": {
           "x": 450,
-          "y": 560
+          "y": 380
         }
       }
     note: false
@@ -139,7 +102,7 @@ view: |-
     "linkLabelsPosition": {},
     "paper": {
       "dimensions": {
-        "height": 575,
+        "height": 395,
         "width": 380,
         "x": 450,
         "y": 50
