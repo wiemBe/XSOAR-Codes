@@ -1,0 +1,13 @@
+{
+  "name": "USTA Threat Stream",
+  "description": "PRODAFT USTA Threat Stream API'sinden malicious-url / domain IOC'lerini çekip XSOAR listelerine yazar.",
+  "support": "community",
+  "currentVersion": "1.0.0",
+  "author": "wiemBe",
+  "created": "2026-12-16T00:00:00Z",
+  "categories": ["Data Enrichment & Threat Intelligence"],
+  "tags": ["USTA", "PRODAFT", "IOC", "Threat Intelligence"],
+  "useCases": [],
+  "keywords": ["usta", "prodaft", "malicious url", "domain", "ioc"],
+  "marketplaces": ["xsoar"]
+}
