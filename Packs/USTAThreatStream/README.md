@@ -31,4 +31,6 @@ Ortamdaki USTA Threat Stream entegrasyonunun (FeedUstaThreatStream) çıktısın
 - Domain kayıtlarının çözüldüğü IP'ler (`ip_addresses`) varsayılan olarak IP listesine eklenmez; paylaşımlı hosting IP'lerini bloklamak masum siteleri de keser. `include_resolved_ips=true` ile açılır.
 - `mode=overwrite` (varsayılan) listeyi her seferinde yeniler; `mode=merge` mevcut listeye ekler.
 - `url_list` verilirse tam URL'ler de ayrı bir listeye yazılır.
-- Hiç kayıt gelmezse veya komutlar hata verirse listeler değiştirilmez.
+- Komutlardan biri bile hata verirse listeler değiştirilmez ve script hata verir; eksik veriyle bloklama listesi ezilmez.
+- Bir tür için hiç değer çıkmazsa o liste boşaltılmaz (`write_when_empty=true` ile boş yazılır).
+- USTA sayfa başına en fazla 100 kayıt döndürdüğü için varsayılan `limit` 100.

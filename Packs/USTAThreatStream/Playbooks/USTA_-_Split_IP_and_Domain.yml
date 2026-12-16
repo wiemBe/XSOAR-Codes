@@ -120,9 +120,9 @@ view: |-
 inputs:
 - key: Limit
   value:
-    simple: "1000"
+    simple: "100"
   required: false
-  description: Her USTA komutundan çekilecek kayıt sayısı.
+  description: Her USTA komutundan çekilecek kayıt sayısı (USTA en fazla 100 kabul eder).
   playbookInputQuery:
 - key: IPList
   value:

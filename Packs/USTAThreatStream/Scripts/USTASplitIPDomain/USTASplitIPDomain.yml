@@ -23,7 +23,12 @@ script: |
       listesine EKLENMEZ: paylaşımlı hosting / CDN IP'lerini bloklamak masum
       siteleri de keser. include_resolved_ips=true ile açılabilir.
     - Özel / rezerve IP'ler (10.x, 192.168.x, 127.x ...) varsayılan olarak atılır.
-    - Hiç kayıt gelmezse veya komutlar hata verirse listeler değiştirilmez.
+    - Komutlardan BİRİ bile hata verirse listeler değiştirilmez ve script hata
+      verir: eksik veriyle bloklama listesini ezmemek için.
+    - Bir tür için (ör. IP) hiç değer çıkmazsa o liste boşaltılmaz
+      (write_when_empty=true ile boş yazılabilir).
+    - USTA API sayfa başına en fazla 100 kayıt döndürür; limit > 100 komutu
+      hataya düşürebilir.
   """
 
   import ipaddress
@@ -212,7 +217,7 @@ script: |
       try:
           args = demisto.args()
           commands = to_list(args.get("commands") or DEFAULT_COMMANDS)
-          limit = arg_to_number(args.get("limit")) or 1000
+          limit = arg_to_number(args.get("limit")) or 100
           url_filter = args.get("url") or "*"
           using = (args.get("using") or "").strip()
           ip_list = (args.get("ip_list") or "USTA_IPs").strip()
@@ -225,8 +230,9 @@ script: |
           skip_private = as_bool(args.get("skip_private_ips"), True)
           exclude_tags = to_list(args.get("exclude_tags"))
           dry_run = as_bool(args.get("dry_run"))
+          write_when_empty = as_bool(args.get("write_when_empty"))
 
-          records, warnings, per_command = [], [], {}
+          records, warnings, errors, per_command = [], [], [], {}
           for command in commands:
               cmd_args = {"url": url_filter, "limit": limit}
               if using:
@@ -234,14 +240,13 @@ script: |
               found, error = run_command(command, cmd_args)
               per_command[command] = len(found)
               if error:
-                  warnings.append(f"{command} hata verdi: {error}")
+                  errors.append(f"{command} (limit={limit}): {error}")
               records.extend(found)
 
+          if errors:
+              raise DemistoException("USTA komutu hata verdi; listeler DEĞİŞTİRİLMEDİ. " + " | ".join(errors))
           if not records:
-              msg = "Hiç kayıt gelmedi; listeler DEĞİŞTİRİLMEDİ."
-              if warnings:
-                  raise DemistoException(msg + " " + " | ".join(warnings))
-              return_results(CommandResults(readable_output=msg))
+              return_results(CommandResults(readable_output="Hiç kayıt gelmedi; listeler DEĞİŞTİRİLMEDİ."))
               return
 
           ips, domains, urls, stats = classify(records, exclude_tags, include_resolved_ips, skip_private)
@@ -250,10 +255,14 @@ script: |
           if dry_run:
               warnings.append("dry_run=true: listeler DEĞİŞTİRİLMEDİ.")
           else:
-              written[ip_list] = write_list(ip_list, ips, mode)
-              written[domain_list] = write_list(domain_list, domains, mode)
+              targets = [(ip_list, ips), (domain_list, domains)]
               if url_list:
-                  written[url_list] = write_list(url_list, urls, mode)
+                  targets.append((url_list, urls))
+              for name, values in targets:
+                  if not values and not write_when_empty:
+                      warnings.append(f"'{name}' için değer çıkmadı; liste DEĞİŞTİRİLMEDİ.")
+                      continue
+                  written[name] = write_list(name, values, mode)
 
           summary = {
               "Commands": per_command,
@@ -298,8 +307,8 @@ args:
   description: "Çalıştırılacak USTA arama komutları (virgülle ayrılmış)."
   defaultValue: "usta-tsa-search-malicious-url,usta-tsa-search-phishing-site"
 - name: limit
-  description: "Her komuttan çekilecek kayıt sayısı."
-  defaultValue: "1000"
+  description: "Her komuttan çekilecek kayıt sayısı. USTA en fazla 100 kabul eder."
+  defaultValue: "100"
 - name: url
   description: "Komutlara geçilecek url filtresi. Hepsi için *."
   defaultValue: "*"
@@ -336,6 +345,13 @@ args:
   - 'false'
 - name: exclude_tags
   description: "Bu etiketlerden birine sahip kayıtlar atılır (virgülle ayrılmış)."
+- name: write_when_empty
+  description: "Bir tür için hiç değer çıkmazsa o listeyi boş olarak yaz."
+  defaultValue: "false"
+  auto: PREDEFINED
+  predefined:
+  - 'true'
+  - 'false'
 - name: dry_run
   description: "true ise listelere yazmaz, yalnızca sonucu gösterir."
   defaultValue: "false"
