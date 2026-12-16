@@ -1,6 +1,6 @@
 {
   "name": "USTA Threat Stream",
-  "description": "USTA Threat Stream entegrasyonunun çıktısını IP ve domain olarak ayırıp XSOAR listelerine yazar.",
+  "description": "USTA Threat Stream ve USOM (Siber Güvenlik Başkanlığı) kaynaklarından zararlı IP ve domainleri ayrı XSOAR listelerine yazar.",
   "support": "community",
   "currentVersion": "1.0.0",
   "author": "wiemBe",

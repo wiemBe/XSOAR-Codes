@@ -1,7 +1,7 @@
 id: USTA - Split IP and Domain
 version: -1
 name: USTA - Split IP and Domain
-description: "USTA Threat Stream'den malicious-url ve phishing-site kayıtlarını çeker, host alanını IP ve domain olarak ayırır; IP'leri USTA_IPs, domain'leri USTA_Domains listesine yazar. Job'a bağlanabilir."
+description: "İki kaynağı paralel çalıştırır. USTA: malicious-url ve phishing-site kayıtlarını IP ve domain olarak ayırıp USTA_IPs / USTA_Domains listelerine yazar. USOM (Siber Güvenlik Başkanlığı): zararlı IP ve domain'leri USOM_IPs / USOM_Domains listelerine yazar. Bir kaynak hata verirse diğeri yine çalışır. Job'a bağlanabilir."
 starttaskid: "0"
 tasks:
   "0":
@@ -18,6 +18,7 @@ tasks:
     nexttasks:
       '#none#':
       - "1"
+      - "4"
     separatecontext: false
     continueonerror: false
     continueonerrortype: ""
@@ -61,12 +62,12 @@ tasks:
       mode:
         simple: ${inputs.Mode}
     separatecontext: false
-    continueonerror: false
+    continueonerror: true
     continueonerrortype: ""
     view: |-
       {
         "position": {
-          "x": 450,
+          "x": 220,
           "y": 200
         }
       }
@@ -105,14 +106,56 @@ tasks:
     quietmode: 0
     isoversize: false
     isautoswitchedtoquietmode: false
+  "4":
+    id: "4"
+    taskid: 3f6b1c2a-8d4e-4a7b-9c1e-1a2b3c4d5e04
+    type: regular
+    task:
+      id: 3f6b1c2a-8d4e-4a7b-9c1e-1a2b3c4d5e04
+      version: -1
+      name: USOM IP / domain çek
+      description: Siber Güvenlik Başkanlığı (USOM) API'sinden zararlı IP ve domain'leri çekip ayrı listelere yazar.
+      scriptName: USOMFetchIPDomain
+      type: regular
+      iscommand: false
+      brand: ""
+    nexttasks:
+      '#none#':
+      - "2"
+    scriptarguments:
+      hours_back:
+        simple: ${inputs.USOMHoursBack}
+      ip_list:
+        simple: ${inputs.USOMIPList}
+      domain_list:
+        simple: ${inputs.USOMDomainList}
+      mode:
+        simple: ${inputs.Mode}
+    separatecontext: false
+    continueonerror: true
+    continueonerrortype: ""
+    view: |-
+      {
+        "position": {
+          "x": 680,
+          "y": 200
+        }
+      }
+    note: false
+    timertriggers: []
+    ignoreworker: false
+    skipunavailable: false
+    quietmode: 0
+    isoversize: false
+    isautoswitchedtoquietmode: false
 view: |-
   {
     "linkLabelsPosition": {},
     "paper": {
       "dimensions": {
         "height": 395,
-        "width": 380,
-        "x": 450,
+        "width": 840,
+        "x": 220,
         "y": 50
       }
     }
@@ -141,6 +184,24 @@ inputs:
     simple: overwrite
   required: false
   description: "overwrite: liste her seferinde yenilenir. merge: yeni değerler eklenir."
+  playbookInputQuery:
+- key: USOMHoursBack
+  value:
+    simple: "24"
+  required: false
+  description: USOM'dan kaç saat geriye gidilecek. Bir ay için 720.
+  playbookInputQuery:
+- key: USOMIPList
+  value:
+    simple: USOM_IPs
+  required: false
+  description: USOM IP'lerinin yazılacağı liste.
+  playbookInputQuery:
+- key: USOMDomainList
+  value:
+    simple: USOM_Domains
+  required: false
+  description: USOM domain'lerinin yazılacağı liste.
   playbookInputQuery:
 outputs: []
 quiet: false

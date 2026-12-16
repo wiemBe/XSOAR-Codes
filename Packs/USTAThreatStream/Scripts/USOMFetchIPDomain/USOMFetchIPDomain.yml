@@ -1,0 +1,388 @@
+commonfields:
+  id: USOMFetchIPDomain
+  version: -1
+name: USOMFetchIPDomain
+comment: "Siber Güvenlik Başkanlığı (USOM) zararlı adres API'sinden IP ve domain'leri çekip USOM_IPs ve USOM_Domains listelerine yazar."
+script: |
+  """
+  USOMFetchIPDomain - Cortex XSOAR automation (Python 3)
+
+  T.C. Siber Güvenlik Başkanlığı (eski USOM) zararlı adres API'sinden IP ve
+  domain'leri çeker ve iki ayrı XSOAR listesine yazar (satır başına bir değer,
+  tekrarsız).
+
+    API     : https://siberguvenlik.gov.tr/api/address/index  (anahtar gerekmez)
+    Belge   : https://siberguvenlik.gov.tr/api/  (Swagger, openapi.yaml)
+    type=ip     -> ip_list     (varsayılan USOM_IPs)
+    type=domain -> domain_list (varsayılan USOM_Domains)
+
+  Notlar
+    - Eski usom.gov.tr/url-list.txt 1 Haziran 2026'da kapandı; bu script yeni API'yi kullanır.
+    - API'nin page parametresi 1'den başlar; per-page en fazla 9999.
+    - API hata verirse listeler değiştirilmez.
+    - Bir tür için hiç değer çıkmazsa o liste boşaltılmaz (write_when_empty=true ile boş yazılır).
+    - Özel / rezerve IP'ler varsayılan olarak atılır.
+  """
+
+  import ipaddress
+  import time
+  from datetime import datetime, timedelta, timezone
+  from urllib.parse import urlsplit
+
+  import requests
+  import urllib3
+
+  DEFAULT_BASE_URL = "https://siberguvenlik.gov.tr"
+  ADDRESS_PATH = "/api/address/index"
+  TYPES = ("ip", "domain")
+  MODES = ("overwrite", "merge")
+  MAX_RETRIES = 3
+  MAX_PAGES = 500
+
+
+  # ----------------------------- yardımcılar -----------------------------
+
+  def as_bool(value, default=False):
+      if value in (None, ""):
+          return default
+      return argToBoolean(value)
+
+
+  def to_list(value):
+      if value in (None, ""):
+          return []
+      if isinstance(value, (list, tuple, set)):
+          items = value
+      else:
+          items = str(value).replace("\n", ",").split(",")
+      return [str(i).strip() for i in items if str(i).strip()]
+
+
+  def unique(values):
+      seen = set()
+      out = []
+      for v in values:
+          if v and v not in seen:
+              seen.add(v)
+              out.append(v)
+      return out
+
+
+  def normalize_ip(value, skip_private, stats):
+      text = str(value or "").strip().strip("[]")
+      if text.count(":") == 1:
+          text = text.split(":", 1)[0]
+      try:
+          ip = ipaddress.ip_address(text)
+      except ValueError:
+          stats["invalid"] += 1
+          return None
+      if skip_private and not ip.is_global:
+          stats["private_ip"] += 1
+          return None
+      return str(ip)
+
+
+  def normalize_domain(value, stats):
+      text = str(value or "").strip().lower()
+      if "://" in text or "/" in text:
+          try:
+              text = urlsplit(text if "://" in text else f"http://{text}").hostname or ""
+          except ValueError:
+              text = ""
+      text = text.rstrip(".")
+      if text.count(":") == 1:
+          text = text.split(":", 1)[0]
+      if not text or " " in text or "." not in text or not all(text.split(".")):
+          stats["invalid"] += 1
+          return None
+      return text
+
+
+  # ----------------------------- API -----------------------------
+
+  def http_get(session, url, params, timeout):
+      last_error = ""
+      for attempt in range(MAX_RETRIES + 1):
+          try:
+              resp = session.get(url, params=params, timeout=timeout)
+          except requests.exceptions.RequestException as exc:
+              last_error = f"bağlantı hatası: {exc}"
+          else:
+              if resp.status_code == 429 or resp.status_code >= 500:
+                  last_error = f"HTTP {resp.status_code}"
+              elif not resp.ok:
+                  raise DemistoException(f"USOM API hatası (HTTP {resp.status_code}): {resp.text[:300]}")
+              else:
+                  try:
+                      data = resp.json()
+                  except ValueError:
+                      raise DemistoException(f"USOM API JSON olmayan yanıt döndü: {resp.text[:300]}")
+                  if not isinstance(data, dict) or "models" not in data:
+                      raise DemistoException(f"USOM API beklenmeyen yanıt döndü: {str(data)[:300]}")
+                  return data
+          if attempt < MAX_RETRIES:
+              time.sleep(2 ** attempt * 2)
+      raise DemistoException(f"USOM API'ye ulaşılamadı ({last_error})")
+
+
+  def fetch_type(session, base_url, addr_type, filters, per_page, max_results, timeout):
+      """Bir tipteki tüm kayıtları sayfalayarak çeker. (values, total, pages, truncated) döndürür."""
+      url = base_url.rstrip("/") + ADDRESS_PATH
+      values, total, pages, truncated = [], 0, 0, False
+      page = 1
+      while True:
+          params = dict(filters, type=addr_type, page=page, **{"per-page": per_page})
+          data = http_get(session, url, params, timeout)
+          pages += 1
+          models = data.get("models") or []
+          total = int(data.get("totalCount") or 0)
+          page_count = int(data.get("pageCount") or 0)
+          values.extend(str(m.get("url") or "").strip() for m in models if isinstance(m, dict))
+          demisto.debug(f"USOM {addr_type} sayfa {page}/{page_count}: {len(models)} kayıt")
+          if len(values) >= max_results:
+              truncated = len(values) > max_results or page < page_count
+              del values[max_results:]
+              break
+          if not models or page >= page_count:
+              break
+          if pages >= MAX_PAGES:
+              truncated = True
+              break
+          page += 1
+      return values, total, pages, truncated
+
+
+  # ----------------------------- listeler -----------------------------
+
+  def read_list(list_name):
+      res = demisto.executeCommand("getList", {"listName": list_name})
+      contents = str((res[0] or {}).get("Contents") or "") if res else ""
+      if not res or is_error(res) or "Item not found" in contents:
+          return None
+      return contents
+
+
+  def write_list(list_name, values, mode):
+      existing = read_list(list_name)
+      final = list(values)
+      if mode == "merge" and existing:
+          old = [line.strip() for line in existing.splitlines() if line.strip()]
+          seen = set(old)
+          final = old + [v for v in values if v not in seen]
+      command = "setList" if existing is not None else "createList"
+      res = demisto.executeCommand(command, {"listName": list_name, "listData": "\n".join(final)})
+      if is_error(res):
+          raise DemistoException(f"'{list_name}' listesine yazılamadı ({command}): {get_error(res)}")
+      return len(final)
+
+
+  # ----------------------------- ana akış -----------------------------
+
+  def build_filters(args, now):
+      hours_back = arg_to_number(args.get("hours_back"))
+      if hours_back is None:
+          hours_back = 24
+      if hours_back <= 0:
+          raise ValueError("hours_back 0'dan büyük olmalı.")
+      start = (args.get("start") or "").strip()
+      end = (args.get("end") or "").strip()
+      filters = {"date_gte": start or (now - timedelta(hours=hours_back)).strftime("%Y-%m-%d %H:%M:%S")}
+      if end:
+          filters["date_lte"] = end
+      level = arg_to_number(args.get("min_criticality"))
+      if level is not None:
+          if not 1 <= level <= 10:
+              raise ValueError("min_criticality 1-10 arasında olmalı.")
+          filters["criticality_level"] = level
+      for key in ("desc", "source", "connectiontype"):
+          if args.get(key):
+              filters[key] = str(args.get(key)).strip()
+      return filters
+
+
+  def main():
+      try:
+          args = demisto.args()
+          now = datetime.now(timezone.utc)
+          filters = build_filters(args, now)
+          base_url = (args.get("base_url") or DEFAULT_BASE_URL).strip()
+          per_page = arg_to_number(args.get("per_page")) or 5000
+          if not 1 <= per_page <= 9999:
+              raise ValueError("per_page 1-9999 arasında olmalı.")
+          max_results = arg_to_number(args.get("max_results")) or 50000
+          timeout = arg_to_number(args.get("timeout")) or 60
+          ip_list = (args.get("ip_list") or "USOM_IPs").strip()
+          domain_list = (args.get("domain_list") or "USOM_Domains").strip()
+          mode = (args.get("mode") or "overwrite").strip().lower()
+          if mode not in MODES:
+              raise ValueError(f"mode şunlardan biri olmalı: {', '.join(MODES)}")
+          skip_private = as_bool(args.get("skip_private_ips"), True)
+          write_when_empty = as_bool(args.get("write_when_empty"))
+          dry_run = as_bool(args.get("dry_run"))
+          insecure = as_bool(args.get("insecure"))
+
+          session = requests.Session()
+          session.trust_env = as_bool(args.get("use_proxy"), True)
+          session.verify = not insecure
+          session.headers.update({"Accept": "application/json", "User-Agent": "XSOAR-USOMFetchIPDomain/1.0"})
+          if insecure:
+              urllib3.disable_warnings()
+
+          stats = {"invalid": 0, "private_ip": 0}
+          raw, totals, pages, truncated = {}, {}, 0, []
+          for addr_type in TYPES:
+              values, total, p, cut = fetch_type(session, base_url, addr_type, filters, per_page, max_results, timeout)
+              raw[addr_type], totals[addr_type] = values, total
+              pages += p
+              if cut:
+                  truncated.append(addr_type)
+
+          ips = unique(normalize_ip(v, skip_private, stats) for v in raw["ip"])
+          domains = unique(normalize_domain(v, stats) for v in raw["domain"])
+
+          warnings, written = [], {}
+          if dry_run:
+              warnings.append("dry_run=true: listeler DEĞİŞTİRİLMEDİ.")
+          else:
+              for name, values in ((ip_list, ips), (domain_list, domains)):
+                  if not values and not write_when_empty:
+                      warnings.append(f"'{name}' için değer çıkmadı; liste DEĞİŞTİRİLMEDİ.")
+                      continue
+                  written[name] = write_list(name, values, mode)
+          if truncated:
+              warnings.append(f"max_results ({max_results}) sınırına ulaşıldı: {', '.join(truncated)}. "
+                              "Aralıkta daha fazla kayıt var.")
+
+          summary = {
+              "DateFrom": filters["date_gte"],
+              "DateTo": filters.get("date_lte", ""),
+              "Filters": {k: v for k, v in filters.items() if k not in ("date_gte", "date_lte")},
+              "APITotalIP": totals["ip"],
+              "APITotalDomain": totals["domain"],
+              "Pages": pages,
+              "IPCount": len(ips),
+              "DomainCount": len(domains),
+              "PrivateIPSkipped": stats["private_ip"],
+              "Invalid": stats["invalid"],
+              "Mode": mode,
+              "DryRun": dry_run,
+              "ListLineCounts": written,
+          }
+          rows = [{"Alan": k, "Değer": v if not isinstance(v, dict) else (", ".join(f"{a}={b}" for a, b in v.items()) or "-")}
+                  for k, v in summary.items()]
+          md = [tableToMarkdown("USOM IP / Domain", rows, headers=["Alan", "Değer"])]
+          md.extend(f"**Uyarı:** {w}" for w in warnings)
+          md.append(tableToMarkdown(f"IP'ler (ilk 20 / {len(ips)})", [{"IP": i} for i in ips[:20]]))
+          md.append(tableToMarkdown(f"Domain'ler (ilk 20 / {len(domains)})", [{"Domain": d} for d in domains[:20]]))
+
+          return_results(CommandResults(
+              outputs={"USOM.Fetch": {**summary, "IPs": ips, "Domains": domains}},
+              readable_output="\n".join(md),
+          ))
+      except Exception as exc:
+          return_error(f"USOMFetchIPDomain başarısız: {exc}", error=exc)
+
+
+  if __name__ in ("__main__", "__builtin__", "builtins"):
+      main()
+type: python
+subtype: python3
+dockerimage: demisto/python3:3.12.13.10116658
+tags:
+- Threat Intelligence
+enabled: true
+scripttarget: 0
+runas: DBotWeakRole
+args:
+- name: hours_back
+  description: "Kaç saat geriye gidilecek (start verilmezse). Bir ay için 720."
+  defaultValue: "24"
+- name: start
+  description: "Başlangıç (ör. 2026-11-01 veya 2026-11-01 00:00:00). Verilirse hours_back kullanılmaz."
+- name: end
+  description: "Bitiş (ör. 2026-12-01). Boşsa şimdi."
+- name: min_criticality
+  description: "Kritiklik seviyesi filtresi (1-10). Boşsa hepsi."
+- name: desc
+  description: "Kategori filtresi (ör. BP bankacılık oltalama, PH oltalama, MD zararlı yazılım). Boşsa hepsi."
+- name: source
+  description: "Kaynak filtresi (ör. US). Boşsa hepsi."
+- name: connectiontype
+  description: "Bağlantı tipi filtresi. Boşsa hepsi."
+- name: ip_list
+  description: "IP'lerin yazılacağı XSOAR listesi."
+  defaultValue: "USOM_IPs"
+- name: domain_list
+  description: "Domain'lerin yazılacağı XSOAR listesi."
+  defaultValue: "USOM_Domains"
+- name: mode
+  description: "overwrite: liste her seferinde yenisiyle değişir. merge: yeni değerler mevcut listeye eklenir."
+  defaultValue: "overwrite"
+  auto: PREDEFINED
+  predefined:
+  - 'overwrite'
+  - 'merge'
+- name: skip_private_ips
+  description: "Özel/rezerve IP'leri (10.x, 192.168.x, 127.x ...) at."
+  defaultValue: "true"
+  auto: PREDEFINED
+  predefined:
+  - 'true'
+  - 'false'
+- name: write_when_empty
+  description: "Bir tür için hiç değer çıkmazsa o listeyi boş olarak yaz."
+  defaultValue: "false"
+  auto: PREDEFINED
+  predefined:
+  - 'true'
+  - 'false'
+- name: dry_run
+  description: "true ise listelere yazmaz, yalnızca sonucu gösterir."
+  defaultValue: "false"
+  auto: PREDEFINED
+  predefined:
+  - 'true'
+  - 'false'
+- name: per_page
+  description: "Sayfa başına kayıt (1-9999)."
+  defaultValue: "5000"
+- name: max_results
+  description: "Her tip için çekilecek maksimum kayıt."
+  defaultValue: "50000"
+- name: base_url
+  description: "API adresi."
+  defaultValue: "https://siberguvenlik.gov.tr"
+- name: use_proxy
+  description: "Sistem proxy ayarlarını kullan."
+  defaultValue: "true"
+  auto: PREDEFINED
+  predefined:
+  - 'true'
+  - 'false'
+- name: insecure
+  description: "SSL sertifikasını doğrulama."
+  defaultValue: "false"
+  auto: PREDEFINED
+  predefined:
+  - 'true'
+  - 'false'
+- name: timeout
+  description: "Her API isteği için zaman aşımı (saniye)."
+  defaultValue: "60"
+outputs:
+- contextPath: USOM.Fetch.IPs
+  type: Unknown
+  description: Çekilen IP adresleri.
+- contextPath: USOM.Fetch.Domains
+  type: Unknown
+  description: Çekilen domain'ler.
+- contextPath: USOM.Fetch.IPCount
+  type: Unknown
+  description: IP sayısı.
+- contextPath: USOM.Fetch.DomainCount
+  type: Unknown
+  description: Domain sayısı.
+fromversion: 6.10.0
+tests:
+- No tests
