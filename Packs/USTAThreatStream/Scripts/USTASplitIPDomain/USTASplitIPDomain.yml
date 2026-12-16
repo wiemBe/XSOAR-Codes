@@ -1,0 +1,364 @@
+commonfields:
+  id: USTASplitIPDomain
+  version: -1
+name: USTASplitIPDomain
+comment: "USTA Threat Stream arama komutlarını çalıştırır, host alanını IP ve domain olarak ayırıp USTA_IPs ve USTA_Domains listelerine yazar."
+script: |
+  """
+  USTASplitIPDomain - Cortex XSOAR automation (Python 3)
+
+  USTA Threat Stream entegrasyonunun (FeedUstaThreatStream) arama komutlarını
+  çalıştırır, dönen kayıtların `host` alanını IP ve domain olarak ayırır ve
+  iki ayrı XSOAR listesine yazar (satır başına bir değer, tekrarsız).
+
+    - host bir IP ise          -> ip_list     (varsayılan USTA_IPs)
+    - host bir domain ise      -> domain_list (varsayılan USTA_Domains)
+    - url_list verilirse tam URL'ler de o listeye yazılır.
+
+  Komutların context yoluna bağlı kalmamak için komut script içinden çağrılır ve
+  ham çıktısı (Contents) okunur.
+
+  Notlar
+    - Domain kayıtlarının çözüldüğü IP'ler (ip_addresses) varsayılan olarak IP
+      listesine EKLENMEZ: paylaşımlı hosting / CDN IP'lerini bloklamak masum
+      siteleri de keser. include_resolved_ips=true ile açılabilir.
+    - Özel / rezerve IP'ler (10.x, 192.168.x, 127.x ...) varsayılan olarak atılır.
+    - Hiç kayıt gelmezse veya komutlar hata verirse listeler değiştirilmez.
+  """
+
+  import ipaddress
+  import json
+  from urllib.parse import urlsplit
+
+  DEFAULT_COMMANDS = "usta-tsa-search-malicious-url,usta-tsa-search-phishing-site"
+  MODES = ("overwrite", "merge")
+
+
+  # ----------------------------- yardımcılar -----------------------------
+
+  def as_bool(value, default=False):
+      if value in (None, ""):
+          return default
+      return argToBoolean(value)
+
+
+  def to_list(value):
+      """Liste ya da virgül/boşluk ayrılmış metni temiz bir listeye çevirir."""
+      if value in (None, ""):
+          return []
+      if isinstance(value, (list, tuple, set)):
+          items = value
+      else:
+          items = str(value).replace("\n", ",").split(",")
+      return [str(i).strip() for i in items if str(i).strip()]
+
+
+  def parse_ip(value):
+      """Değer IP ise normalize edilmiş halini döndürür, değilse None. Port ve köşeli parantez temizlenir."""
+      text = str(value or "").strip().strip("[]")
+      candidates = [text]
+      if text.count(":") == 1:  # 1.2.3.4:8080
+          candidates.append(text.split(":", 1)[0])
+      for c in candidates:
+          try:
+              return ipaddress.ip_address(c)
+          except ValueError:
+              continue
+      return None
+
+
+  def host_of(rec):
+      host = str(rec.get("host") or "").strip()
+      if not host:
+          url = str(rec.get("url") or "").strip()
+          if url:
+              try:
+                  host = urlsplit(url if "://" in url else f"http://{url}").hostname or ""
+              except ValueError:
+                  host = ""
+      return host.lower().rstrip(".")
+
+
+  def looks_like_domain(host):
+      if not host or " " in host or "/" in host or "." not in host:
+          return False
+      if host.count(":") == 1:
+          host = host.split(":", 1)[0]
+      return all(part for part in host.split("."))
+
+
+  def strip_port(host):
+      return host.split(":", 1)[0] if host.count(":") == 1 else host
+
+
+  # ----------------------------- komut çıktısı -----------------------------
+
+  def extract_records(obj):
+      """Komut çıktısından host/url içeren kayıt sözlüklerini toplar."""
+      if isinstance(obj, str):
+          try:
+              obj = json.loads(obj)
+          except ValueError:
+              return []
+      if isinstance(obj, list):
+          out = []
+          for item in obj:
+              if isinstance(item, dict) and ("host" in item or "url" in item):
+                  out.append(item)
+              elif isinstance(item, (list, dict)):
+                  out.extend(extract_records(item))
+          return out
+      if isinstance(obj, dict):
+          if "host" in obj or "url" in obj:
+              return [obj]
+          out = []
+          for value in obj.values():
+              if isinstance(value, (list, dict)):
+                  out.extend(extract_records(value))
+          return out
+      return []
+
+
+  def run_command(command, cmd_args):
+      """Komutu çalıştırır. (records, error) döndürür."""
+      res = demisto.executeCommand(command, cmd_args)
+      if not res:
+          return [], "boş yanıt"
+      if is_error(res):
+          return [], get_error(res)
+      records = []
+      for entry in res:
+          if not isinstance(entry, dict):
+              continue
+          found = extract_records(entry.get("Contents"))
+          if not found:
+              found = extract_records(entry.get("EntryContext") or {})
+          records.extend(found)
+      return records, None
+
+
+  # ----------------------------- listeler -----------------------------
+
+  def read_list(list_name):
+      res = demisto.executeCommand("getList", {"listName": list_name})
+      contents = str((res[0] or {}).get("Contents") or "") if res else ""
+      if not res or is_error(res) or "Item not found" in contents:
+          return None
+      return contents
+
+
+  def write_list(list_name, values, mode):
+      existing = read_list(list_name)
+      final = list(values)
+      if mode == "merge" and existing:
+          old = [line.strip() for line in existing.splitlines() if line.strip()]
+          seen = set(old)
+          final = old + [v for v in values if v not in seen]
+      command = "setList" if existing is not None else "createList"
+      res = demisto.executeCommand(command, {"listName": list_name, "listData": "\n".join(final)})
+      if is_error(res):
+          raise DemistoException(f"'{list_name}' listesine yazılamadı ({command}): {get_error(res)}")
+      return len(final)
+
+
+  def unique(values):
+      seen = set()
+      out = []
+      for v in values:
+          if v and v not in seen:
+              seen.add(v)
+              out.append(v)
+      return out
+
+
+  # ----------------------------- ana akış -----------------------------
+
+  def classify(records, exclude_tags, include_resolved_ips, skip_private):
+      excluded = {t.lower() for t in exclude_tags}
+      ips, domains, urls = [], [], []
+      stats = {"excluded_by_tag": 0, "private_ip": 0, "unknown_host": 0}
+
+      def add_ip(ip):
+          if skip_private and not ip.is_global:
+              stats["private_ip"] += 1
+              return
+          ips.append(str(ip))
+
+      for rec in records:
+          tags = {t.lower() for t in to_list(rec.get("tags"))}
+          if excluded & tags:
+              stats["excluded_by_tag"] += 1
+              continue
+          host = host_of(rec)
+          ip = parse_ip(host)
+          if ip:
+              add_ip(ip)
+          elif looks_like_domain(host):
+              domains.append(strip_port(host))
+              if include_resolved_ips:
+                  for value in to_list(rec.get("ip_addresses")):
+                      resolved = parse_ip(value)
+                      if resolved:
+                          add_ip(resolved)
+          else:
+              stats["unknown_host"] += 1
+          url = str(rec.get("url") or "").strip()
+          if url:
+              urls.append(url)
+      return unique(ips), unique(domains), unique(urls), stats
+
+
+  def main():
+      try:
+          args = demisto.args()
+          commands = to_list(args.get("commands") or DEFAULT_COMMANDS)
+          limit = arg_to_number(args.get("limit")) or 1000
+          url_filter = args.get("url") or "*"
+          using = (args.get("using") or "").strip()
+          ip_list = (args.get("ip_list") or "USTA_IPs").strip()
+          domain_list = (args.get("domain_list") or "USTA_Domains").strip()
+          url_list = (args.get("url_list") or "").strip()
+          mode = (args.get("mode") or "overwrite").strip().lower()
+          if mode not in MODES:
+              raise ValueError(f"mode şunlardan biri olmalı: {', '.join(MODES)}")
+          include_resolved_ips = as_bool(args.get("include_resolved_ips"))
+          skip_private = as_bool(args.get("skip_private_ips"), True)
+          exclude_tags = to_list(args.get("exclude_tags"))
+          dry_run = as_bool(args.get("dry_run"))
+
+          records, warnings, per_command = [], [], {}
+          for command in commands:
+              cmd_args = {"url": url_filter, "limit": limit}
+              if using:
+                  cmd_args["using"] = using
+              found, error = run_command(command, cmd_args)
+              per_command[command] = len(found)
+              if error:
+                  warnings.append(f"{command} hata verdi: {error}")
+              records.extend(found)
+
+          if not records:
+              msg = "Hiç kayıt gelmedi; listeler DEĞİŞTİRİLMEDİ."
+              if warnings:
+                  raise DemistoException(msg + " " + " | ".join(warnings))
+              return_results(CommandResults(readable_output=msg))
+              return
+
+          ips, domains, urls, stats = classify(records, exclude_tags, include_resolved_ips, skip_private)
+
+          written = {}
+          if dry_run:
+              warnings.append("dry_run=true: listeler DEĞİŞTİRİLMEDİ.")
+          else:
+              written[ip_list] = write_list(ip_list, ips, mode)
+              written[domain_list] = write_list(domain_list, domains, mode)
+              if url_list:
+                  written[url_list] = write_list(url_list, urls, mode)
+
+          summary = {
+              "Commands": per_command,
+              "RecordCount": len(records),
+              "IPCount": len(ips),
+              "DomainCount": len(domains),
+              "URLCount": len(urls),
+              "ExcludedByTag": stats["excluded_by_tag"],
+              "PrivateIPSkipped": stats["private_ip"],
+              "UnknownHost": stats["unknown_host"],
+              "Mode": mode,
+              "DryRun": dry_run,
+              "ListLineCounts": written,
+          }
+          rows = [{"Alan": k, "Değer": json.dumps(v, ensure_ascii=False) if isinstance(v, dict) else v}
+                  for k, v in summary.items()]
+          md = [tableToMarkdown("USTA IP / Domain ayrımı", rows, headers=["Alan", "Değer"])]
+          md.extend(f"**Uyarı:** {w}" for w in warnings)
+          md.append(tableToMarkdown(f"IP'ler (ilk 20 / {len(ips)})", [{"IP": i} for i in ips[:20]]))
+          md.append(tableToMarkdown(f"Domain'ler (ilk 20 / {len(domains)})", [{"Domain": d} for d in domains[:20]]))
+
+          return_results(CommandResults(
+              outputs={"USTA.Split": {**summary, "IPs": ips, "Domains": domains}},
+              readable_output="\n".join(md),
+          ))
+      except Exception as exc:
+          return_error(f"USTASplitIPDomain başarısız: {exc}", error=exc)
+
+
+  if __name__ in ("__main__", "__builtin__", "builtins"):
+      main()
+type: python
+subtype: python3
+dockerimage: demisto/python3:3.12.13.10116658
+tags:
+- Threat Intelligence
+enabled: true
+scripttarget: 0
+runas: DBotWeakRole
+args:
+- name: commands
+  description: "Çalıştırılacak USTA arama komutları (virgülle ayrılmış)."
+  defaultValue: "usta-tsa-search-malicious-url,usta-tsa-search-phishing-site"
+- name: limit
+  description: "Her komuttan çekilecek kayıt sayısı."
+  defaultValue: "1000"
+- name: url
+  description: "Komutlara geçilecek url filtresi. Hepsi için *."
+  defaultValue: "*"
+- name: using
+  description: "USTA entegrasyon instance adı (boşsa varsayılan)."
+- name: ip_list
+  description: "IP'lerin yazılacağı XSOAR listesi."
+  defaultValue: "USTA_IPs"
+- name: domain_list
+  description: "Domain'lerin yazılacağı XSOAR listesi."
+  defaultValue: "USTA_Domains"
+- name: url_list
+  description: "Tam URL'lerin yazılacağı liste. Boşsa URL listesi yazılmaz."
+- name: mode
+  description: "overwrite: liste her seferinde yenisiyle değişir. merge: yeni değerler mevcut listeye eklenir."
+  defaultValue: "overwrite"
+  auto: PREDEFINED
+  predefined:
+  - 'overwrite'
+  - 'merge'
+- name: include_resolved_ips
+  description: "Domain kayıtlarının çözüldüğü IP'leri de IP listesine ekle (paylaşımlı hosting riski)."
+  defaultValue: "false"
+  auto: PREDEFINED
+  predefined:
+  - 'true'
+  - 'false'
+- name: skip_private_ips
+  description: "Özel/rezerve IP'leri (10.x, 192.168.x, 127.x ...) at."
+  defaultValue: "true"
+  auto: PREDEFINED
+  predefined:
+  - 'true'
+  - 'false'
+- name: exclude_tags
+  description: "Bu etiketlerden birine sahip kayıtlar atılır (virgülle ayrılmış)."
+- name: dry_run
+  description: "true ise listelere yazmaz, yalnızca sonucu gösterir."
+  defaultValue: "false"
+  auto: PREDEFINED
+  predefined:
+  - 'true'
+  - 'false'
+outputs:
+- contextPath: USTA.Split.IPs
+  type: Unknown
+  description: Ayrılan IP adresleri.
+- contextPath: USTA.Split.Domains
+  type: Unknown
+  description: Ayrılan domain'ler.
+- contextPath: USTA.Split.IPCount
+  type: Unknown
+  description: IP sayısı.
+- contextPath: USTA.Split.DomainCount
+  type: Unknown
+  description: Domain sayısı.
+- contextPath: USTA.Split.RecordCount
+  type: Unknown
+  description: Komutlardan gelen toplam kayıt.
+fromversion: 6.10.0
+tests:
+- No tests

@@ -1,38 +1,34 @@
 # USTA Threat Stream
 
-PRODAFT USTA Threat Stream API'sinden malicious-url / domain IOC'lerini çeker, filtreler ve bir XSOAR listesine yazar.
+Ortamdaki USTA Threat Stream entegrasyonunun (FeedUstaThreatStream) çıktısını IP ve domain olarak ayırıp iki XSOAR listesine yazar. Listeler firewall / EDL tarafında bloklama için kullanılabilir.
 
 ## İçerik
 
 | Tür | Ad | Dosya |
 | --- | --- | --- |
-| Script | USTAFetchMaliciousURLs | [USTAFetchMaliciousURLs.yml](Scripts/USTAFetchMaliciousURLs/USTAFetchMaliciousURLs.yml) |
+| Script | USTASplitIPDomain | [USTASplitIPDomain.yml](Scripts/USTASplitIPDomain/USTASplitIPDomain.yml) |
+| Playbook | USTA - Split IP and Domain | [USTA_-_Split_IP_and_Domain.yml](Playbooks/USTA_-_Split_IP_and_Domain.yml) |
+
+## Bağımlılık
+
+- USTA Threat Stream entegrasyonu kurulu ve `usta-tsa-search-malicious-url`, `usta-tsa-search-phishing-site` komutları çalışıyor olmalı.
 
 ## Kurulum
 
-1. **Settings > Advanced > Lists** altında `USTA_API_Token` adında bir liste aç, içine yalnızca USTA token'ını yaz (`Bearer ` öneki gerekmez). Token koda yazılmaz.
-2. **Automation** sayfasında **Upload / Import** ile `USTAFetchMaliciousURLs.yml` dosyasını yükle.
-3. Script ayarlarında Docker image'ın `demisto/python3:3.12.13.10116658` olduğunu kontrol et; uzun aralıklar (ör. 30 gün) için **Timeout** değerini 15-20 dakikaya çıkar.
-4. XSOAR'ın `usta.prodaft.com` adresine (gerekirse proxy üzerinden) çıkabildiğinden emin ol.
+1. **Automation** sayfasından `USTASplitIPDomain.yml` dosyasını import et.
+2. **Playbooks** sayfasından `USTA_-_Split_IP_and_Domain.yml` dosyasını import et.
+3. Önce War Room'da deneme: `!USTASplitIPDomain limit=50 dry_run=true`
+4. Düzenli çalışması için **Jobs** altında bir job aç ve bu playbook'u seç.
 
-## Kullanım
+## Nasıl ayırır
 
-Son 30 günün domain IOC'lerini, satır başına bir domain olacak şekilde ayrı bir listeye yazmak:
-
-```
-!USTAFetchMaliciousURLs hours_back=720 is_domain=true list_format=domains max_results=50000 list_name=USTA_Domains_30d
-```
-
-Önce `dry_run=true` ile çalıştırıp sayılara bakmak önerilir; bu modda listeye yazılmaz.
-
-| Argüman | Açıklama |
+| Kayıttaki `host` | Gittiği liste |
 | --- | --- |
-| `hours_back` / `start`, `end` | Zaman aralığı. Varsayılan son 24 saat. |
-| `is_domain` | `true`: yalnızca domain IOC'leri, `false`: yalnızca URL IOC'leri. |
-| `list_format` | `urls`, `domains`, `json`, `csv`. |
-| `list_name` | Hedef liste; içeriği her çalıştırmada tamamen değişir. |
-| `max_results` | Üst sınır; aşılırsa çıktıda `Truncated: true` görünür. |
-| `only_active` | Yalnızca `valid_until`'ı geçmemiş kayıtlar. |
-| `token_list` | Token'ın okunduğu liste (varsayılan `USTA_API_Token`). |
+| IP adresi (port varsa temizlenir) | `USTA_IPs` |
+| Domain | `USTA_Domains` |
+| Özel / rezerve IP (10.x, 192.168.x, 127.x ...) | atılır (`skip_private_ips=false` ile açılır) |
 
-API hatasında hedef liste değiştirilmez.
+- Domain kayıtlarının çözüldüğü IP'ler (`ip_addresses`) varsayılan olarak IP listesine eklenmez; paylaşımlı hosting IP'lerini bloklamak masum siteleri de keser. `include_resolved_ips=true` ile açılır.
+- `mode=overwrite` (varsayılan) listeyi her seferinde yeniler; `mode=merge` mevcut listeye ekler.
+- `url_list` verilirse tam URL'ler de ayrı bir listeye yazılır.
+- Hiç kayıt gelmezse veya komutlar hata verirse listeler değiştirilmez.

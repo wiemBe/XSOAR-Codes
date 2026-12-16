@@ -1,0 +1,149 @@
+id: USTA - Split IP and Domain
+version: -1
+name: USTA - Split IP and Domain
+description: "USTA Threat Stream'den malicious-url ve phishing-site kayıtlarını çeker, host alanını IP ve domain olarak ayırır; IP'leri USTA_IPs, domain'leri USTA_Domains listesine yazar. Job'a bağlanabilir."
+starttaskid: "0"
+tasks:
+  "0":
+    id: "0"
+    taskid: 3f6b1c2a-8d4e-4a7b-9c1e-1a2b3c4d5e01
+    type: start
+    task:
+      id: 3f6b1c2a-8d4e-4a7b-9c1e-1a2b3c4d5e01
+      version: -1
+      name: ""
+      description: ""
+      iscommand: false
+      brand: ""
+    nexttasks:
+      '#none#':
+      - "1"
+    separatecontext: false
+    continueonerror: false
+    continueonerrortype: ""
+    view: |-
+      {
+        "position": {
+          "x": 450,
+          "y": 50
+        }
+      }
+    note: false
+    timertriggers: []
+    ignoreworker: false
+    skipunavailable: false
+    quietmode: 0
+    isoversize: false
+    isautoswitchedtoquietmode: false
+  "1":
+    id: "1"
+    taskid: 3f6b1c2a-8d4e-4a7b-9c1e-1a2b3c4d5e02
+    type: regular
+    task:
+      id: 3f6b1c2a-8d4e-4a7b-9c1e-1a2b3c4d5e02
+      version: -1
+      name: USTA IP / domain ayır
+      description: USTA arama komutlarını çalıştırır, IP'leri ve domain'leri ayrı listelere yazar.
+      scriptName: USTASplitIPDomain
+      type: regular
+      iscommand: false
+      brand: ""
+    nexttasks:
+      '#none#':
+      - "2"
+    scriptarguments:
+      limit:
+        simple: ${inputs.Limit}
+      ip_list:
+        simple: ${inputs.IPList}
+      domain_list:
+        simple: ${inputs.DomainList}
+      mode:
+        simple: ${inputs.Mode}
+    separatecontext: false
+    continueonerror: false
+    continueonerrortype: ""
+    view: |-
+      {
+        "position": {
+          "x": 450,
+          "y": 200
+        }
+      }
+    note: false
+    timertriggers: []
+    ignoreworker: false
+    skipunavailable: false
+    quietmode: 0
+    isoversize: false
+    isautoswitchedtoquietmode: false
+  "2":
+    id: "2"
+    taskid: 3f6b1c2a-8d4e-4a7b-9c1e-1a2b3c4d5e03
+    type: title
+    task:
+      id: 3f6b1c2a-8d4e-4a7b-9c1e-1a2b3c4d5e03
+      version: -1
+      name: Bitti
+      description: ""
+      iscommand: false
+      brand: ""
+    separatecontext: false
+    continueonerror: false
+    continueonerrortype: ""
+    view: |-
+      {
+        "position": {
+          "x": 450,
+          "y": 380
+        }
+      }
+    note: false
+    timertriggers: []
+    ignoreworker: false
+    skipunavailable: false
+    quietmode: 0
+    isoversize: false
+    isautoswitchedtoquietmode: false
+view: |-
+  {
+    "linkLabelsPosition": {},
+    "paper": {
+      "dimensions": {
+        "height": 395,
+        "width": 380,
+        "x": 450,
+        "y": 50
+      }
+    }
+  }
+inputs:
+- key: Limit
+  value:
+    simple: "1000"
+  required: false
+  description: Her USTA komutundan çekilecek kayıt sayısı.
+  playbookInputQuery:
+- key: IPList
+  value:
+    simple: USTA_IPs
+  required: false
+  description: IP'lerin yazılacağı liste.
+  playbookInputQuery:
+- key: DomainList
+  value:
+    simple: USTA_Domains
+  required: false
+  description: Domain'lerin yazılacağı liste.
+  playbookInputQuery:
+- key: Mode
+  value:
+    simple: overwrite
+  required: false
+  description: "overwrite: liste her seferinde yenilenir. merge: yeni değerler eklenir."
+  playbookInputQuery:
+outputs: []
+quiet: false
+fromversion: 6.10.0
+tests:
+- No tests

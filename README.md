@@ -21,7 +21,7 @@ Packs/
 | Pack | İçerik |
 | --- | --- |
 | [NessusCVETargetedScan](Packs/NessusCVETargetedScan) | NVD'deki yüksek/kritik CVE'leri takip eder, tenable.com'da Nessus plugin'i çıkınca hedefli Nessus taraması başlatır. |
-| [USTAThreatStream](Packs/USTAThreatStream) | PRODAFT USTA'dan malicious-url / domain IOC'lerini çekip XSOAR listesine yazar. |
+| [USTAThreatStream](Packs/USTAThreatStream) | USTA Threat Stream çıktısını IP ve domain olarak ayırıp ayrı XSOAR listelerine yazar. |
 
 ## Kurallar
 
